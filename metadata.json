@@ -1,0 +1,6 @@
+{
+  "name": "Solar Performance Intelligence",
+  "description": "Understand. Diagnose. Optimise. Multi-tenant solar performance intelligence, deterministic engineering diagnostics, and LYRA agentic support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

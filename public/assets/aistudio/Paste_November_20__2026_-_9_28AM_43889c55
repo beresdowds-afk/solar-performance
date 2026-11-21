@@ -1,0 +1,820 @@
+ID
+Requirement
+Priority
+Acceptance criteria
+ENG-001
+Provide versioned deterministic functions for PV yield, battery autonomy, energy balance, load headroom and electrical limit checks.
+P0
+Functions have unit tests, engineering review, documented assumptions and version identifiers.
+ENG-002
+Calculate temperature-adjusted PV open-circuit voltage and validate string limits where required inputs exist.
+P0
+Checks use the exact module and inverter specifications and relevant temperature assumptions.
+ENG-003
+Check inverter continuous and surge capacity against known load characteristics.
+P0
+The result distinguishes measured, estimated and nameplate loads and explains uncertainty.
+ENG-004
+Calculate battery usable energy and autonomy using chemistry, permitted DoD, inverter losses and current load assumptions.
+P0
+Outputs are ranges where inputs are uncertain; no universal battery assumptions are applied.
+ENG-005
+Compare expected and actual output using aligned weather, equipment and telemetry data.
+P1
+The comparison discloses missing inputs and does not label modelled estimates as measured facts.
+ENG-006
+Provide equipment compatibility checks based on documented evidence and approved rules.
+P1
+Voltage matching alone cannot establish full compatibility; communications and manufacturer restrictions are considered.
+ENG-007
+Return calculation inputs, units, assumptions, source references and engine version.
+P0
+A reviewer can reproduce the result from the saved calculation record.
+ENG-008
+Prevent the language model from overriding hard engineering constraints.
+P0
+Constraint violations block the proposed action and are covered by adversarial tests.
+
+
+2.8 Agentic Customer Support Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+AI-001
+Classify incoming reports into safety, performance, availability, expectation, configuration, maintenance or unknown categories.
+P0
+Classification includes rationale and can be corrected by an authorised human.
+AI-002
+Run safety triage before ordinary troubleshooting.
+P0
+Safety signals trigger the approved emergency flow before further diagnostic questions.
+AI-003
+Retrieve the installation digital twin, exact equipment documents, relevant telemetry and weather context.
+P0
+The investigation records which sources were consulted and their freshness.
+AI-004
+Ask targeted follow-up questions to close material evidence gaps.
+P0
+Questions are prioritised; the system avoids unnecessary long questionnaires.
+AI-005
+Maintain multiple diagnostic hypotheses with supporting and contradicting evidence.
+P0
+The agent distinguishes confirmed facts from hypotheses and does not force a single root cause prematurely.
+AI-006
+Generate customer explanations in accessible language and supported languages.
+P1
+Technical claims link to evidence; safety translations are approved and tested.
+AI-007
+Offer only approved low-risk customer actions within platform and tenant policy.
+P0
+Actions are checked against safety policy and installation context before display.
+AI-008
+Create an escalation brief when confidence, safety or physical inspection criteria require it.
+P0
+Brief contains complaint, installation context, evidence, tests, hypotheses and escalation reason.
+AI-009
+Schedule follow-up and verify whether the issue was resolved.
+P1
+Follow-up outcomes are recorded and unresolved cases reopen or escalate according to policy.
+AI-010
+Support shadow mode and human approval before autonomous customer delivery.
+P0
+Tenant or platform can enable shadow mode; AI output is not sent to customers unless authorised.
+AI-011
+Record model, prompt, retrieval and diagnostic-engine versions for every case.
+P0
+An investigation can be audited and replayed to the extent source data remains available.
+AI-012
+Prevent unsupported certainty and require an insufficient-evidence response where necessary.
+P0
+Evaluation tests verify the agent says what is unknown and requests evidence or escalates.
+
+
+2.9 Safety and Intervention Policy
+Safety policy is a platform-level control and cannot be weakened by tenant customisation. The system must not instruct customers to open electrical enclosures, touch exposed conductors, alter wiring, bypass fuses/breakers/protection, defeat BMS safeguards, or perform live electrical work.
+Level
+Permitted activity
+Control
+L0 — Explain
+Explain system behaviour, weather effects, energy balance and documented fault meanings.
+Autonomous, evidence-grounded communication.
+L1 — Safe customer checks
+Collect readings/photos; observe displays from a safe distance; switch off discretionary loads; perform other explicitly approved low-risk actions.
+Only from approved procedures; stop if danger is observed.
+L2 — Remote configuration
+Change supported inverter schedules or operating parameters.
+Explicit customer/authorised installer approval, authenticated command path, manufacturer limits, pre/post checks, rollback where supported and audit log.
+L3 — Physical intervention
+Inspect wiring, replace components, open enclosures, test live circuits or repair equipment.
+Qualified technician only; create work order and provide diagnostic brief.
+
+
+Immediate escalation triggers include smoke, burning smell, arcing/sparking, exposed live conductors, water ingress into electrical equipment, swollen or venting batteries, unusual heat, suspected electric shock, repeated protective trips, ground/insulation faults and any manufacturer-defined critical alarm. The system should provide conservative emergency advice approved by qualified safety personnel and direct the customer to keep clear and contact emergency/qualified assistance as appropriate.
+Confidence scores are not safety permissions. A high-confidence diagnosis does not authorise a prohibited action. Emergency instructions must be specific to the situation and must not casually recommend operating switches or isolators where doing so could expose the customer to danger.
+2.10 Maintenance, Field Service and Warranty Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+FSM-001
+Create work orders from AI escalation or human support decisions.
+P1
+Work order links to case and installation and contains structured diagnostic evidence.
+FSM-002
+Assign work orders to technicians by region, skill, availability and installer rules.
+P2
+Assignment is auditable and can be manually overridden by authorised staff.
+FSM-003
+Allow technicians to record inspection findings, root cause, actions, parts and labour.
+P1
+Technician report is attributable, timestamped and linked to the installation.
+FSM-004
+Record customer confirmation and post-service outcome.
+P1
+Case closure requires a defined outcome or documented reason for closure.
+FSM-005
+Track warranty terms, serial numbers, proof of purchase and claims.
+P2
+Warranty status is derived from documented terms and dates; uncertain status is flagged.
+FSM-006
+Schedule preventive maintenance and customer reminders.
+P2
+Schedules are configurable by equipment, manufacturer guidance and installer policy.
+
+
+2.11 Analytics and Continuous Improvement
+Tenant dashboards: complaint volume, resolution time, remote resolution rate, repeat incidents, escalation reasons and customer satisfaction.
+Asset dashboards: generation trends, battery performance, availability, fault history and maintenance status.
+Platform dashboards: equipment model coverage, documentation freshness, integration health and diagnostic evaluation performance.
+Learning workflow: technician-confirmed root causes may be de-identified and used in controlled evaluation or shared knowledge proposals, subject to consent, rights and governance.
+Do not automatically train or modify production behaviour from individual conversations. Improvements require evaluation, approval and versioned release.
+3. User Journeys and Key Workflows
+3.1 Installer Onboarding and Customisation
+Installer registers and verifies its business account.
+Platform provisions an isolated tenant and default roles.
+Installer configures company identity, service regions, support contacts and customer channels.
+Installer selects equipment manufacturers and models from the shared catalogue.
+Installer uploads missing datasheets, manuals and private procedures.
+Shared documents enter the ingestion and validation workflow; private procedures remain tenant-scoped.
+Installer configures autonomy levels and escalation routing within platform safety limits.
+Installer invites staff and registers its first customers and installations.
+3.2 Customer Complaint to Resolution
+Customer contacts the installer-branded support channel and is authenticated or matched to an installation.
+Triage agent identifies the symptom and screens for immediate safety concerns.
+Context service retrieves the correct digital twin, equipment revisions, prior incidents and relevant documentation.
+Data gathering agent checks telemetry and environmental data availability and asks only material follow-up questions.
+Engineering services calculate expected performance and validate equipment/load constraints.
+Diagnostic agent maintains competing hypotheses and evidence.
+Resolution agent offers a safe explanation/action or requests further evidence.
+If unsafe, uncertain, recurrent or physical work is needed, escalation service creates a field diagnostic brief.
+Customer receives status updates and a follow-up check; technician-confirmed outcome is recorded.
+3.3 Equipment Document Contribution
+Contributor uploads a document and declares source, model, version and rights to submit.
+Ingestion service scans the file, extracts text/tables/figures and calculates file/content hashes.
+Classification service proposes manufacturer, category, model and document type.
+Validation service compares extracted values with existing records and identifies conflicts.
+Curator reviews the document and structured extraction.
+Approved version is published to the shared repository with provenance; rejected or uncertain content remains unpublished.
+Retrieval index is updated and all authorised tenants can query the approved model documentation.
+3.4 Field Escalation and Feedback
+Escalation creates a work order with structured evidence and a recommended inspection plan.
+Installer assigns a qualified technician.
+Technician reviews the brief before arrival and records findings after inspection.
+Actual root cause and corrective action are captured separately from the AI hypothesis.
+Case outcome is used for tenant analytics and, where permitted, controlled diagnostic evaluation.
+4. System Architecture Specification
+4.1 Architecture Overview
+The recommended initial implementation is a modular, API-first application with independently deployable integration and processing workers where operationally justified. Avoid premature microservice proliferation. Keep bounded modules and interfaces clear so high-volume telemetry, document processing and agent execution can be separated as scale and operational needs become measurable.
+Layer
+Responsibilities
+Primary components
+Experience / Channel
+Installer portal, customer portal, technician interface, WhatsApp and other messaging adapters.
+React/TypeScript web app; Capacitor mobile shell if required; channel webhooks.
+API and Identity
+Authentication, tenant resolution, authorisation, rate limits, API contracts.
+Backend API, identity provider, RBAC/ABAC, tenant context middleware.
+Domain Services
+Customer, installation, equipment, cases, work orders, warranty and configuration.
+Modular backend domains and transactional PostgreSQL.
+Shared Intelligence
+Equipment catalogue, document processing, search, RAG and knowledge governance.
+Object storage, metadata database, full-text search, pgvector, ingestion workers.
+Engineering and Diagnostics
+Calculations, constraints, diagnostic state machine, agent orchestration and policy gates.
+Deterministic calculation library, rules engine, agent orchestrator, evaluation service.
+Data and Integrations
+Weather, inverter APIs, BMS, meters, gateways and MQTT telemetry.
+Vendor adapters, message broker, ingestion workers, time-series store.
+Operations and Governance
+Audit, observability, secrets, model governance, backups and security.
+Central logs/metrics/traces, secrets manager, CI/CD, backup and restore.
+
+
+4.2 Logical Architecture Diagram
+CUSTOMER CHANNELS                 INSTALLER / TECHNICIAN WORKSPACE
+WhatsApp • Web • Mobile           Portal • Work orders • Analytics
+             |                                  |
+             +--------------- API GATEWAY / IDENTITY ----------------+
+                             Tenant context • RBAC/ABAC
+                                         |
+       +---------------- DOMAIN SERVICES / MODULAR BACKEND ----------+
+       | Customers | Installations/Digital Twins | Cases | Work Orders |
+       | Installer Config | Equipment Catalogue | Warranty | Consent   |
+       +---------------------------+----------------------------------+
+                                   |
+       +---------------------------+----------------------------------+
+       |                    INTELLIGENCE PLANE                         |
+       |  Solar Orchestrator                                           |
+       |   | Triage | Context | Equipment | Weather | Load/Performance |
+       |   | Diagnostic | Resolution | Escalation | Follow-up          |
+       |  Policy/Safety Gate  <----> Deterministic Engineering Engine  |
+       |  RAG Retrieval       <----> Shared + Tenant Knowledge         |
+       +---------------------------+----------------------------------+
+                                   |
+       +---------------------------+----------------------------------+
+       |                       DATA PLANE                              |
+       | PostgreSQL | Object Storage | Vector/Full-text Index           |
+       | Time-series Telemetry | Audit/Event Store | Cache              |
+       +---------------------------+----------------------------------+
+                                   |
+       +---------------------------+----------------------------------+
+       |                 EXTERNAL INTEGRATION PLANE                    |
+       | Weather / Solar Resource | Inverter APIs | BMS | MQTT/EMQX     |
+       | Smart Meters | WhatsApp Provider | SMS/Email/Voice             |
+       +---------------------------------------------------------------+
+4.3 Recommended Technology Baseline
+Concern
+Recommended baseline
+Notes / decision criteria
+Web frontend
+React + TypeScript + Tailwind
+Installer and customer portals; role-aware navigation.
+Mobile
+Capacitor initially; native components only where necessary
+Reuse web experience; support camera, notifications and offline evidence capture.
+Backend
+Python FastAPI modular application
+Strong ecosystem for engineering calculations, data processing and AI integration.
+Primary database
+PostgreSQL
+Transactional records, tenant-scoped schemas/rows, metadata and audit references.
+Vector retrieval
+pgvector plus PostgreSQL full-text search
+Hybrid retrieval with exact model/variant filters; evaluate dedicated search only if scale requires.
+Time-series
+PostgreSQL partitioning initially; TimescaleDB where operationally justified
+Select based on telemetry volume, retention and query profile.
+Object storage
+Cloud object storage with private buckets
+Original PDFs, images, videos, reports and derived artifacts.
+Agent orchestration
+LangGraph or a controlled custom state machine
+Use durable state, explicit tool permissions and deterministic transitions.
+Engineering calculations
+Versioned Python package/service
+Pure functions, unit-aware inputs, reviewed formulas and regression tests.
+Messaging / IoT
+MQTT broker such as EMQX plus webhook adapters
+Per-device identity, topic ACLs, TLS and message validation.
+Weather
+Provider adapter supporting weather and irradiance services
+Do not hard-code one provider; store source and data quality.
+AI models
+Model-provider abstraction; OpenAI API as an initial option
+No model is the authority for equipment limits or safety policy.
+Observability
+Structured logs, metrics, traces and alerting
+Include tenant-safe correlation IDs and redact personal/secret data.
+
+
+4.4 Deployment Topology
+Deploy the application in a cloud environment with separate runtime identities for the public API, background workers, document ingestion, telemetry ingestion and scheduled jobs. Use private networking and managed services where practical. Store credentials in a secrets manager, not source code or client applications.
+Public edge: HTTPS load balancer/WAF or managed ingress, rate limiting and webhook verification.
+Application runtime: API service and worker services with least-privilege service identities.
+Data services: managed PostgreSQL, private object storage, secrets manager and telemetry storage.
+Async processing: queue/event bus for document ingestion, telemetry processing, notifications and durable agent tasks.
+External connectivity: outbound allowlists where feasible; webhook endpoints verify signatures and replay protections.
+Environments: development, staging and production with separate data, credentials and tenant test fixtures.
+Resilience: database backups, point-in-time recovery where supported, object versioning and tested restore procedures.
+5. Data Architecture
+5.1 Core Domain Entities
+Entity
+Purpose / key relationships
+Tenant
+Installer/principal workspace; owns users, customers, installations, policies and private knowledge.
+TenantUser / RoleGrant
+User membership and role/attribute permissions within a tenant.
+Customer
+Customer identity, contact preferences, consent and tenant relationship.
+Installation
+Physical site and system identity; belongs to a tenant and customer.
+EquipmentInstance
+Installed component linked to shared equipment model; includes serial, firmware, install date and status.
+EquipmentModel
+Canonical manufacturer/model/variant record in shared catalogue.
+EquipmentDocument
+Original document metadata, source, rights, version, validation and publication state.
+DocumentPassage / ExtractedSpec
+Indexed text, tables and structured specification values with page-level provenance.
+InstallationTopology
+PV strings, MPPT mapping, battery banks, AC/DC connections and system relationships.
+LoadItem / LoadProfile
+Appliances, power characteristics, schedule and measured/estimated usage.
+CommissioningRecord
+As-built measurements, tests, settings and acceptance evidence.
+TelemetryPoint / TelemetryBatch
+Time-stamped canonical measurements and quality metadata.
+WeatherObservation
+Location/time weather and irradiance observations with provider and data type.
+SupportCase / Conversation
+Customer complaint, messages, status, category and linked installation.
+DiagnosticRun / Hypothesis / Evidence
+Agent run, competing causes, supporting/contradicting evidence and confidence.
+CalculationRun
+Engineering function, inputs, outputs, assumptions and version.
+WorkOrder / TechnicianReport
+Field assignment, findings, root cause, action, parts and outcome.
+WarrantyRecord
+Coverage, terms, dates, proof and claim state.
+AuditEvent
+Security-sensitive actions, document governance, configuration changes and remote commands.
+RemoteCommand
+Proposed and approved remote setting change, target, validation, execution result and rollback data.
+
+
+5.2 Tenant Isolation and Shared Data Boundaries
+Use a shared platform database with explicit tenant ownership and row-level security or an equivalently strong server-enforced isolation strategy. Tenant identifiers must be derived from authenticated membership, not trusted from arbitrary client-supplied values. All background jobs and agent tools must carry an authenticated tenant context.
+Shared equipment records are platform-owned and read-only to ordinary tenant users. Contributions are submitted as tenant-attributed records and become global only after governance approval. Tenant-private knowledge and installation data are never included in global retrieval indexes unless explicitly de-identified, permitted and approved for a defined purpose.
+Cross-tenant analytics must use aggregated/de-identified data and must be subject to minimum cohort thresholds and privacy review. Platform support access to tenant content should be exceptional, purpose-limited, logged and governed.
+5.3 Data Provenance and Quality
+Every important value should record source type: manufacturer document, commissioning measurement, device telemetry, weather provider, technician observation, customer statement, OCR extraction or model estimate.
+Store units, timestamp, timezone, measurement location, model/firmware applicability and quality status.
+Do not overwrite historical configuration; use effective-dated versions or immutable change records.
+Keep original source files and extracted values linked so a reviewer can trace a diagnosis back to evidence.
+Distinguish absent, unknown, stale, invalid and zero values. These states are not interchangeable.
+5.4 Suggested Core API Resources
+Resource
+Example operations
+/tenants
+Create tenant; update workspace settings; manage tenant membership.
+/equipment-manufacturers and /equipment-models
+Search approved global catalogue; retrieve model and variant specifications.
+/knowledge-submissions
+Upload document; inspect extraction; submit for review; retrieve status.
+/customers and /installations
+Create and manage tenant-owned customer/site/digital twin records.
+/installations/{id}/configuration
+Read current and historical as-built configuration.
+/telemetry/{installation_id}
+Query measurements, freshness and quality flags.
+/support-cases
+Create case, add messages/evidence, retrieve status and customer-visible findings.
+/diagnostic-runs
+Start, inspect and review diagnostic investigation.
+/work-orders
+Create, assign and update field work.
+/remote-commands
+Propose, approve, execute and inspect permitted remote configuration changes.
+/webhooks/{provider}
+Receive authenticated provider callbacks and device events.
+
+
+API implementation must include schema validation, pagination, idempotency for write operations, rate limits, tenant authorisation and consistent error contracts. Remote commands and financial/operationally consequential actions must not be exposed as generic unrestricted endpoints.
+6. Agent and Diagnostic Orchestration Specification
+6.1 Orchestrator Responsibilities
+Create a durable diagnostic session linked to a support case and installation.
+Run safety triage before ordinary diagnosis.
+Select specialist tools and agents based on symptom and evidence availability.
+Enforce tool permissions, tenant boundaries and data minimisation.
+Maintain an evidence ledger and diagnostic hypotheses.
+Invoke deterministic engineering calculations where required.
+Require explicit approval for controlled actions.
+Produce a customer explanation or escalation packet.
+Persist model, prompt, retrieval and calculation versions for audit.
+6.2 Specialist Agents and Tool Boundaries
+Agent
+Allowed tools / data
+Must not do
+Triage
+Complaint text/media classification; safety rules; customer/installation match.
+Continue ordinary troubleshooting after a critical safety trigger.
+Context/Data Gathering
+Read authorised digital twin, case history, docs, telemetry and weather; ask customer questions.
+Invent missing configuration or represent stale data as current.
+Equipment Intelligence
+Search approved exact-model manuals, fault codes, extracted specs and compatibility records.
+Use a similar model's specification as if exact; override source hierarchy.
+Environmental Intelligence
+Retrieve weather/irradiance; call yield model with required inputs.
+Assert soiling/shading or weather as a confirmed cause without evidence.
+Load/Performance
+Read measured load/telemetry; call energy and autonomy calculations.
+Treat appliance nameplate estimates as measured consumption.
+Diagnostic
+Create and rank hypotheses using evidence and calculation outputs.
+Change equipment settings or issue physical repair instructions.
+Resolution
+Generate safe customer-facing explanation and approved L0/L1 steps.
+Generate unapproved electrical procedures or exceed policy.
+Escalation/Maintenance
+Create work orders, assign permitted queues, schedule follow-ups.
+Close safety-critical cases without required human disposition.
+
+
+6.3 Diagnostic State Machine
+State
+Entry / action
+Exit condition
+RECEIVED
+Complaint received and linked to customer/installation.
+Identity and case established or clarification requested.
+SAFETY_SCREEN
+Check text, voice and image evidence for hazards and critical alarms.
+Safe to continue, or emergency escalation.
+CONTEXT_ASSEMBLY
+Load digital twin, equipment revisions, history, docs and available telemetry/weather.
+Sufficient context or evidence gaps identified.
+EVIDENCE_GATHERING
+Ask targeted questions or request display/photo/manual reading.
+Required evidence obtained, customer unavailable or escalation threshold reached.
+ENGINEERING_ANALYSIS
+Run deterministic calculations and constraints.
+Outputs and assumptions recorded.
+HYPOTHESIS_TESTING
+Compare probable causes and evidence for/against each.
+Supported explanation, unresolved uncertainty or escalation.
+SAFE_RESOLUTION
+Provide explanation and approved low-risk actions.
+Customer confirms resolution, follow-up pending or unresolved.
+ESCALATED
+Create diagnostic brief/work order and notify authorised staff.
+Human accepts, resolves or returns for additional evidence.
+FOLLOW_UP
+Check outcome and monitor relevant measures.
+Resolved/closed or case reopened/escalated.
+CLOSED
+Record outcome, disposition and learning eligibility.
+Reopen only through defined policy.
+
+
+6.4 Evidence and Confidence Model
+Each diagnostic assertion should be tagged as one of: measured fact, manufacturer-documented fact, commissioning record, technician-confirmed fact, customer-reported fact, modelled estimate, inference or hypothesis. Confidence should reflect evidence quality, freshness, source reliability, consistency and competing explanations—not merely the language model's self-reported certainty.
+A diagnostic result should include: symptom, likely causes, supporting evidence, contradicting evidence, missing evidence, calculation references, source citations, confidence band, safe next step and escalation rationale. Confidence thresholds must be calibrated using labelled field cases and evaluated by symptom class.
+6.5 RAG Source Hierarchy
+Exact manufacturer documentation applicable to the exact model/variant and relevant firmware/revision.
+Approved manufacturer compatibility bulletins and technical notices.
+Installation-specific commissioning records and as-built configuration.
+Verified telemetry and validated sensor readings.
+Technician-confirmed service history.
+Approved installer procedures and policies.
+Curated general engineering references.
+Customer statements and unverified external content, clearly labelled as such.
+If sources conflict, the agent must disclose the conflict and request review rather than silently select a convenient answer. Exact model/variant filtering is mandatory before semantic ranking.
+6.6 Remote Configuration Command Protocol
+Remote configuration is not part of the first autonomous MVP. When introduced, it must use a separate command service and approval workflow.
+Agent proposes a specific parameter change with reason, current value, proposed value, manufacturer source and expected effect.
+Policy engine validates model/firmware applicability, permitted range, tenant policy and safety constraints.
+Customer or authorised installer explicitly approves the exact change.
+Command service authenticates the device/provider, checks freshness and idempotency, then executes.
+System verifies acknowledgement and post-change telemetry; failed or unexpected results trigger rollback where supported or human escalation.
+Every proposal, approval, command, response and resulting state is immutably audited.
+7. Security, Privacy, Safety and Governance
+7.1 Security Requirements
+Strong authentication for installers and staff; support MFA for privileged roles.
+Role- and attribute-based access control with tenant-scoped authorisation.
+Server-side tenant context enforcement and automated cross-tenant isolation tests.
+Encryption in transit and at rest; managed keys and rotation policies.
+Secrets stored in a secrets manager; never embedded in frontend bundles, prompts or logs.
+Webhook signature validation, timestamp/replay protection and idempotent event handling.
+Per-device credentials and MQTT topic ACLs; certificate-based identity where feasible.
+File upload validation, malware scanning, content-type verification and safe PDF processing.
+Prompt-injection defences: treat retrieved documents and customer uploads as untrusted data, not instructions.
+Rate limiting, abuse detection, audit trails and secure administrative access.
+Regular vulnerability scanning, dependency updates, penetration testing and incident response.
+7.2 Privacy and Data Governance
+Collect only customer and site information needed to provide the service.
+Obtain and record consent or other valid basis for communications, telemetry connections, images and location processing.
+Define data controller/processor roles contractually between platform and installer.
+Define retention, deletion, export and legal-hold rules for customer records, conversations, telemetry and evidence.
+Do not use identifiable customer data to train shared models by default.
+Use de-identification and approval before cross-tenant analytics or shared case learning.
+Provide tenant-level data export and controlled deletion workflows subject to legal and contractual obligations.
+7.3 AI Governance
+Version prompts, models, tools, retrieval indexes and diagnostic policies.
+Maintain test suites for normal, ambiguous, adversarial and safety-critical scenarios.
+Evaluate hallucination, source citation accuracy, model/variant matching, calculation correctness and unsafe-action refusal.
+Use shadow mode and human review before enabling autonomous resolution for each complaint category.
+Provide an emergency kill switch to disable autonomous customer actions or a specific integration.
+Monitor drift and regressions after model, prompt, document or engineering-rule changes.
+8. Non-Functional Requirements
+ID
+Quality attribute
+Requirement / target for initial production design
+NFR-001
+Availability
+Target 99.5% monthly availability for core support APIs after MVP; define exclusions and service credits contractually.
+NFR-002
+Performance
+Typical non-agent API reads target p95 under 500 ms under agreed load; agent response time is measured separately by workflow.
+NFR-003
+Scalability
+Scale API, document workers, telemetry ingestion and agent workers independently.
+NFR-004
+Durability
+Use durable queues/state for long-running diagnostics, document processing and notifications; retry safely with idempotency.
+NFR-005
+Observability
+Structured logs, metrics, traces, correlation IDs and alerting across each case and integration.
+NFR-006
+Data integrity
+Use transactions for critical domain changes; immutable audit records for approvals and remote commands.
+NFR-007
+Accessibility
+Customer and installer interfaces should target WCAG 2.1 AA for core workflows.
+NFR-008
+Internationalisation
+Support timezone-aware timestamps, metric units, locale-aware messaging and future multi-currency/region settings.
+NFR-009
+Maintainability
+Modular codebase, documented API contracts, automated tests and versioned migrations.
+NFR-010
+Recoverability
+Define RPO/RTO by data class; test database and object-storage restoration.
+NFR-011
+Security
+No known critical/high vulnerabilities at release; conduct independent testing before broad commercial launch.
+NFR-012
+Explainability
+Customer-facing diagnostic claims must be traceable to evidence or clearly labelled as estimates/hypotheses.
+
+
+Targets above are initial engineering objectives, not a guarantee. They must be refined after expected tenant count, installation count, telemetry frequency, message volume and budget are agreed.
+9. Testing and Acceptance Strategy
+9.1 Test Layers
+Unit tests: engineering formulas, unit conversions, equipment limit checks, policy rules and tenant resolution.
+Integration tests: database access controls, document ingestion, weather adapters, inverter APIs, MQTT and messaging providers.
+Contract tests: canonical telemetry mapping and external provider schema changes.
+End-to-end tests: installer onboarding, document contribution, installation registration, complaint, diagnosis, escalation and technician closure.
+Security tests: cross-tenant access, privilege escalation, webhook replay, prompt injection, malicious uploads and secrets exposure.
+AI evaluation: exact-model retrieval, citation correctness, evidence separation, uncertainty handling and safe refusal.
+Field validation: shadow-mode comparison with technician-confirmed root causes across representative equipment and regions.
+9.2 Release Acceptance Gates
+Gate
+Minimum acceptance condition
+Tenant foundation
+Cross-tenant negative tests pass; privileged access and audit are operational.
+Knowledge repository
+Exact-model search, provenance, document versioning, rights declaration and curator approval work end-to-end.
+Digital twin
+A technician can reconstruct the as-built system and historical configuration for a test installation.
+Diagnostic MVP
+Case workflow retrieves installation context, asks targeted questions, cites applicable sources and records uncertainty.
+Safety
+All critical safety scenarios trigger approved escalation; prohibited instructions are blocked in adversarial tests.
+Engineering
+Calculation functions pass reviewed test vectors and return reproducible inputs/outputs.
+Autonomous pilot
+Only approved L0/L1 case classes are enabled after shadow-mode evaluation and human sign-off.
+Telemetry pilot
+Readings are authenticated, correctly mapped, quality-labelled and visibly distinguish stale/missing data.
+Production launch
+Monitoring, backups, restore test, incident response, support ownership and rollback procedures are complete.
+
+
+10. Delivery Roadmap and MVP Definition
+Phase
+Deliverables
+Exit criteria
+0 — Discovery and validation
+Installer interviews, target hardware shortlist, safety review, data model validation, channel/provider choices, success baselines.
+Approved PRD, architecture decisions, pilot partners and measurable acceptance plan.
+1 — SaaS foundation
+Tenant lifecycle, identity/RBAC, installer workspace, customer and installation registry, audit foundation.
+Secure tenant isolation and usable installer onboarding.
+2 — Shared knowledge
+Manufacturer/model catalogue, document upload, extraction, validation, versioning, hybrid search and private knowledge.
+Approved exact-model manuals retrievable with citations; tenant-private documents isolated.
+3 — Digital twin and support MVP
+As-built configuration, load profile, customer web/WhatsApp intake, case management, safety triage, RAG and escalation.
+End-to-end case diagnosis using uploaded/manual evidence; human review enabled.
+4 — Engineering and weather
+PV/battery/load calculation library, weather/irradiance adapters, expectation-vs-reality diagnostics.
+Reviewed calculation suite and explainable performance comparisons.
+5 — Telemetry
+Initial inverter integrations, canonical telemetry, device identity, time-series storage and alerts.
+Reliable data for selected pilot equipment; freshness and quality visible.
+6 — Field operations
+Work orders, technician app/portal, service findings, warranty and follow-up.
+Closed-loop field resolution and confirmed root-cause records.
+7 — Predictive and scale
+Anomaly detection, predictive maintenance, broader manufacturer coverage, advanced analytics and regional expansion.
+Measured predictive value and operational readiness at larger scale.
+
+
+10.1 Recommended MVP Boundary
+The MVP should not wait for universal inverter API coverage. It should deliver useful support using the shared equipment repository, accurate installation digital twins, customer-submitted evidence, a small set of deterministic calculations, weather context and human-reviewed escalation.
+Recommended MVP capabilities:
+Installer tenant registration and workspace customisation.
+Shared manufacturer/model catalogue with governed datasheet/manual upload.
+Tenant-private procedures and knowledge.
+Customer and installation digital twin registration.
+Appliance/load inventory and commissioning baseline.
+Customer web chat and one priority messaging channel (WhatsApp if provider access and policy allow).
+Safety triage and controlled diagnostic workflow.
+Exact-model RAG with source citations.
+Initial calculations for battery autonomy, load headroom and basic PV energy expectation.
+Case management, technician escalation brief and human review.
+Shadow mode and diagnostic evaluation records.
+Defer broad remote inverter control, universal telemetry, predictive failure claims and autonomous resolution of complex hardware faults until integration quality and field validation justify them.
+11. Product Metrics and Operational KPIs
+Metric
+Definition / measurement
+Remote resolution rate
+Cases closed without physical visit, segmented by symptom and verified outcome.
+AI diagnostic agreement
+Share of cases where technician-confirmed root cause matches or includes the AI's ranked hypotheses.
+First useful response time
+Time from complaint receipt to a response that contains relevant next steps or a clear evidence request.
+Time to resolution
+Elapsed time from case creation to verified closure.
+Repeat incident rate
+Share of installations with recurrence of the same or related issue within a defined period.
+Escalation precision
+Share of escalated cases judged to require human/physical intervention.
+Unsafe guidance rate
+Confirmed unsafe or prohibited guidance incidents; target zero.
+Knowledge retrieval success
+Rate of queries retrieving the correct exact-model/version source with valid citations.
+Document freshness
+Share of active equipment models with current applicable documentation.
+Telemetry freshness
+Share of expected readings arriving within configured freshness windows.
+Customer satisfaction
+Post-case rating and qualitative feedback.
+Avoided site visits
+Installer-validated visits that were not required after remote resolution.
+
+
+Targets should be set after a pilot baseline. Do not claim a fixed percentage of complaints or site visits will be eliminated before field evidence exists.
+12. Risks, Dependencies and Mitigations
+Risk / dependency
+Impact
+Mitigation
+Incomplete or inaccurate as-built records
+Wrong diagnosis or unsafe recommendation.
+Required-field validation, commissioning capture, explicit unknowns and technician verification.
+Incorrect document/model matching
+Wrong electrical limits or fault interpretation.
+Exact model/variant matching, provenance, curator review and conflict handling.
+Copyright/licensing restrictions
+Shared repository exposure or takedown risk.
+Contributor rights declaration, controlled publication, source attribution and takedown workflow.
+Inconsistent vendor APIs
+Telemetry gaps or broken integrations.
+Adapter architecture, provider contracts, health monitoring and manual fallback.
+Weather data resolution/accuracy
+Misleading yield comparisons.
+Source-quality labels, local calibration and uncertainty ranges.
+LLM hallucination or prompt injection
+Unsafe or incorrect support.
+RAG grounding, tool allowlists, untrusted-document handling, deterministic constraints and evaluations.
+Customer-provided image/OCR error
+Incorrect code or reading.
+Show extracted value for confirmation; retain OCR confidence and source image.
+Poor connectivity
+Delayed data and customer support.
+Asynchronous queues, low-bandwidth channel flows, cached read-only context and clear stale-data notices.
+Over-automation too early
+Safety incidents and loss of trust.
+Shadow mode, case-class rollout, approval gates and emergency disablement.
+Telemetry scale and cost
+High storage/processing cost.
+Sampling policy, tiered retention, aggregation and workload sizing.
+Cross-tenant data leakage
+Severe privacy and commercial harm.
+Server-side tenant enforcement, RLS, isolation tests, least privilege and audit.
+
+
+13. Open Decisions Requiring Product Owner Approval
+The following decisions are deliberately left open rather than silently assumed. They should be resolved during Phase 0 discovery.
+Decision
+Recommended starting position
+Why it matters
+Product name and brand
+Use “Solar Intelligence Platform” as working title.
+Final naming, domain and brand identity remain to be approved.
+Initial geography
+Nigeria-first pilot, architecture region-neutral.
+Determines languages, weather sources, regulations, data residency and messaging providers.
+Initial customer segment
+Small-to-mid-sized installers serving residential and SME systems.
+Keeps MVP workflows and onboarding manageable.
+Initial equipment coverage
+Select a short list based on pilot installers' actual installed base.
+Avoids broad catalogue work before usage evidence.
+First customer channel
+Web chat plus WhatsApp where provider approval is available.
+WhatsApp adoption is attractive, but provider onboarding, template and messaging policies apply.
+Cloud provider and region
+Select after cost, data residency, operational skills and existing infrastructure review.
+Avoids prematurely coupling the product to one cloud.
+Shared document licensing
+Require contributor rights declaration and curator approval.
+Essential for a lawful and trusted shared repository.
+Commercial packaging
+Base subscription plus installation/device tiers; enterprise/white-label options.
+Pricing requires customer discovery and cost modelling.
+Remote configuration
+Exclude from MVP; later introduce as explicit opt-in capability.
+High consequence and requires robust command security and rollback.
+Autonomy thresholds
+Begin in shadow mode; calibrate by complaint class.
+Thresholds must be evidence-based, not arbitrary global percentages.
+
+
+14. Definition of Done for the Product Baseline
+The product vision, personas, scope, non-goals and principal workflows are approved.
+Shared equipment knowledge governance and tenant/private data boundaries are approved.
+Digital twin data requirements and provenance model are approved.
+Safety intervention levels and prohibited actions are approved by qualified technical/safety reviewers.
+Initial manufacturer/model shortlist and pilot installers are identified.
+Cloud, database, messaging and weather provider decisions are documented.
+Engineering formulas and calculation test vectors have named technical owners.
+MVP acceptance criteria and field evaluation plan are measurable.
+Security, privacy, document rights and operational responsibilities are assigned.
+Appendix A — Initial Diagnostic Scenario Catalogue
+Scenario
+Key evidence to gather
+Potential diagnostic branches
+Battery runtime reduced
+SOC trend, battery current/voltage, usable capacity, load timeline, charge history, BMS alarms.
+Load growth; inadequate recharge; battery degradation; incorrect SOC calibration; BMS protection; configuration.
+Low solar generation
+PV power/voltage/current per MPPT, irradiance, temperature, orientation, shading/soiling evidence, inverter status.
+Weather-limited; shading/soiling; string mismatch; disconnected string; MPPT/inverter issue; measurement gap.
+Inverter trips under load
+Load watts/VA, surge events, inverter rating, temperature, fault code, grid/gen status.
+Overload; motor starting surge; overheating; short/earth fault; grid abnormality; equipment fault.
+Battery not reaching full charge
+PV input, charge current, charge settings, battery limits, BMS state, daily energy balance.
+Insufficient harvest; charge-current limit; configured SOC ceiling; BMS restriction; battery fault; telemetry error.
+System shuts down at night
+Battery SOC/voltage, low-voltage cutoff, load profile, battery temperature, inverter event log.
+Energy deficit; excessive load; battery capacity loss; cutoff/configuration; BMS protection.
+Unexpected high grid/generator use
+Energy source priority, PV generation, load demand, battery SOC, grid/gen availability and settings.
+Insufficient PV; load exceeds design; schedule/priority setting; equipment fault; customer expectation.
+
+
+Appendix B — Minimum Evidence Record for a Diagnostic Claim
+Field
+Description
+Claim
+Plain-language statement of the finding or hypothesis.
+Claim type
+Measured fact, documented fact, estimate, inference or hypothesis.
+Installation context
+Installation ID and configuration revision used.
+Evidence references
+Telemetry IDs, document/version/page, weather record, customer statement or technician record.
+Time window
+Relevant start/end timestamps and timezone.
+Calculation
+Function name/version, inputs, units, assumptions and outputs, where applicable.
+Supporting / contradicting evidence
+Evidence for and against the claim.
+Confidence band
+Calibrated confidence category and reason.
+Safety classification
+Applicable safety status and permitted next action.
+Disposition
+Customer guidance, further data request, human review or work order.
+
+
+Appendix C — Glossary
+Term
+Definition
+As-built configuration
+The actual equipment and topology installed at the customer's site, not merely the original proposal.
+Digital twin
+Versioned digital representation of an individual solar installation and its operational history.
+RAG
+Retrieval-Augmented Generation; retrieves relevant source material to ground model responses.
+MPPT
+Maximum Power Point Tracking; inverter/charge-controller function for extracting PV power.
+BMS
+Battery Management System; monitors and protects battery operation.
+SOC
+State of Charge; estimated remaining battery charge.
+DoD
+Depth of Discharge; portion of battery capacity used.
+Telemetry
+Time-stamped operational measurements from equipment or monitoring devices.
+Plane-of-array irradiance
+Solar irradiance incident on the plane of the PV modules.
+Tenant
+An installer/principal's isolated workspace within the shared SaaS platform.
+
+

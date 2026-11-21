@@ -1,0 +1,2291 @@
+SOLAR INTELLIGENCE
+PLATFORM
+PRODUCT REQUIREMENTS DOCUMENT
+& SYSTEM ARCHITECTURE SPECIFICATION
+Version 1.0  |  20 November 2026
+Status: Baseline for product discovery, architecture and implementation planning
+A multi-tenant, agentic solar diagnostics, customer support
+and asset performance management platform
+
+Document Control
+Field
+Value
+Document title
+Solar Intelligence Platform — PRD and System Architecture Specification
+Version / date
+1.0 / 20 November 2026
+Status
+Baseline specification; subject to validation during discovery and technical design
+Product model
+B2B2C multi-tenant SaaS with optional white-label customer experiences
+Initial market assumption
+Nigeria-first, designed for multi-region expansion
+Primary users
+Platform operator, solar installer/principal, technician, customer, approved knowledge contributor
+Primary product objective
+Resolve a high proportion of solar support complaints safely using installation-specific, evidence-based diagnostics
+Document owner
+Product and Architecture
+
+
+Change control: material changes to safety boundaries, tenant isolation, shared knowledge governance, engineering calculations or data ownership require documented review and approval.
+Executive Summary
+Solar Intelligence is a configurable, multi-tenant SaaS platform for solar installation companies and their customers. It combines a governed shared equipment knowledge repository, installer-specific workspaces, installation digital twins, weather and solar-resource intelligence, equipment telemetry, deterministic engineering calculations, agentic diagnostics, customer communications and field-service workflows.
+The platform is not intended to be a generic chatbot. It is an evidence-driven technical support system. For each complaint, it retrieves the relevant installation configuration and manufacturer documentation, gathers missing information, evaluates environmental and operating conditions, runs validated engineering calculations, tests competing diagnostic hypotheses and either provides a safe resolution or escalates with a structured field diagnostic brief.
+A central differentiator is the shared Equipment Knowledge Repository. Participating installers may contribute equipment datasheets and manuals. After provenance, model identity, version and quality checks, approved documents and extracted specifications become available to other authorised tenants. Tenant customer records, installation records, proprietary procedures and operational data remain isolated.
+The system must always separate AI reasoning from authoritative engineering constraints. Language models may interpret evidence and communicate findings; deterministic, tested services must perform calculations and enforce equipment limits. Safety rules override confidence scores and autonomous-resolution targets.
+1. Product Requirements Document
+1.1 Product Vision
+Make reliable, installation-specific solar technical support available at any time, reducing avoidable support calls and site visits while improving customer understanding, system uptime, maintenance quality and installer operational efficiency.
+1.2 Problem Statement
+Solar customers frequently report that systems are underperforming, shutting down, failing to charge or not meeting expected backup duration. Installers and principals often have to investigate remotely with incomplete information or dispatch technicians before the cause is understood. Many complaints arise from a combination of system sizing, weather, load growth, operating settings, equipment faults, installation defects, maintenance conditions or unrealistic expectations.
+Current support processes commonly lack a unified view of the as-installed configuration, manufacturer-specific limits, historical performance, weather conditions, load patterns and previous incidents. The product addresses this fragmentation.
+1.3 Product Goals and Outcomes
+Goal
+Intended outcome / measure
+Reduce avoidable site visits
+Measure remote resolution rate and percentage of visits avoided, validated by installer disposition.
+Improve first-response quality
+Measure time to first useful response and completeness of evidence gathered.
+Increase diagnostic usefulness
+Measure agreement between AI hypothesis and technician-confirmed root cause.
+Improve customer experience
+Measure customer satisfaction, repeat complaint rate and resolution time.
+Protect people and equipment
+Track safety-gate performance, unsafe instruction incidents and policy violations; target zero unsafe guidance.
+Create reusable equipment intelligence
+Measure approved model/document coverage, document quality and retrieval success.
+Improve asset performance visibility
+Measure telemetry coverage, anomaly detection precision and maintenance completion.
+
+
+1.4 Non-Goals for Initial Release
+Replacing qualified electricians or solar technicians for physical inspection, repair or commissioning.
+Autonomously opening electrical enclosures, changing wiring, bypassing protection or performing unsafe electrical work.
+Guaranteeing energy yield, battery runtime or equipment life where input data and environmental conditions do not support such certainty.
+Supporting every manufacturer and monitoring provider at launch.
+Automatically publishing unverified user-uploaded documents or AI-generated conclusions as authoritative shared technical knowledge.
+Operating as an electricity retailer, utility billing platform or payment platform in the initial scope.
+1.5 Users, Roles and Personas
+Persona / role
+Needs
+Typical permissions
+Platform Administrator
+Manage tenants, shared catalogue, governance, plans, integrations and platform operations.
+Platform-wide administration; controlled access to shared repository; tenant metadata. No routine access to tenant private customer content.
+Knowledge Curator / Reviewer
+Validate uploaded manuals, extracted specifications, provenance and versions.
+Review, approve, reject, supersede or quarantine shared knowledge submissions.
+Installer Principal / Tenant Admin
+Configure company workspace, staff, equipment portfolio, support policies and customers.
+Tenant administration and authorised customer/installation access.
+Installer Support Agent
+Review complaints, AI findings and customer communications.
+Tenant support cases and assigned installations.
+Technician / Field Engineer
+Receive work orders, inspect installations and record confirmed causes and actions.
+Assigned work orders and relevant installation technical records.
+Customer / System Owner
+Report problems, view their installation, receive guidance and follow up.
+Own installation(s), own cases and customer-visible reports only.
+Approved Knowledge Contributor
+Submit equipment documentation and corrections.
+Submit documents and view submission status; no approval authority unless separately granted.
+
+
+1.6 Product Principles
+Installation-specific before generic: identify the correct installation and equipment before diagnosing.
+Evidence before assertion: distinguish measured facts, manufacturer specifications, estimates, assumptions and hypotheses.
+Physics before fault attribution: assess expected performance under actual conditions before alleging hardware failure, except where safety signals require immediate escalation.
+Safety before autonomy: a safety trigger overrides normal diagnostic flow and confidence scoring.
+Shared knowledge, private operations: equipment knowledge may be shared under governance; tenant and customer information remains isolated.
+Human-confirmed learning: verified field outcomes improve evaluation datasets; unverified AI conclusions do not become authoritative facts.
+Graceful operation with incomplete data: ask targeted questions and clearly state uncertainty rather than fabricate telemetry or configuration.
+2. Product Scope and Functional Requirements
+2.1 Product Modules
+Module
+Scope
+Platform Administration
+Tenant lifecycle, roles, subscription entitlements, platform settings, audit and operational controls.
+Installer Workspace
+Company profile, branding, supported regions, staff, policies, channels and equipment portfolio.
+Shared Equipment Knowledge
+Manufacturer/model catalogue, document ingestion, extraction, validation, versioning, provenance and retrieval.
+Private Installer Knowledge
+Installer procedures, service policies, internal guides and tenant-only knowledge.
+Customer Management
+Customer records, consent, communication preferences and linked installations.
+Installation Registry / Digital Twin
+As-built configuration, commissioning baseline, equipment serials, topology, location and history.
+Load Management
+Appliance inventory, rated/estimated power, usage schedule, measured load and changes over time.
+Weather and Solar Resource
+Current, historical and forecast weather, irradiance and expected-yield context.
+Equipment Integrations
+Manufacturer APIs, monitoring portals, gateways, meters, BMS and MQTT device connections.
+Telemetry Management
+Time-series readings, quality flags, alerts, retention and derived metrics.
+Engineering Engine
+Validated calculations, constraints, compatibility checks and calculation provenance.
+AI Diagnostic Centre
+Triage, context assembly, hypothesis testing, evidence ledger, confidence and resolution workflow.
+Customer Service Centre
+WhatsApp, web, mobile, voice/SMS/email adapters and conversation management.
+Maintenance and Field Service
+Work orders, technician dispatch, service reports, parts, follow-up and maintenance schedules.
+Warranty Management
+Warranty terms, evidence, claims and expiry notifications.
+Analytics and Reporting
+Support performance, asset health, equipment trends and tenant business intelligence.
+AI Governance and Evaluation
+Prompt/model versions, test suites, safety evaluation, shadow mode and outcome feedback.
+
+
+2.2 Shared Equipment Knowledge Repository Requirements
+The repository is a platform-level service with controlled contribution and publication. It is not a shared tenant file drive. The platform stores original documents, extracted structured specifications, searchable passages, document relationships, validation status and revision history.
+ID
+Requirement
+Priority
+Acceptance criteria
+EKR-001
+Maintain a canonical manufacturer, product family and equipment model catalogue.
+P0
+A model has a stable identity, category, manufacturer and variant identifiers; duplicate candidates can be flagged and merged under curator control.
+EKR-002
+Allow authorised installer users to upload datasheets, manuals, fault-code lists and compatibility documents.
+P0
+Upload records uploader, tenant, timestamp, declared manufacturer/model, document type, source and consent/licence declaration.
+EKR-003
+Extract structured specifications and document passages from PDFs and supported formats.
+P0
+Extracted values retain page/table/section source references and extraction confidence; unreadable content is flagged.
+EKR-004
+Validate model identity, document provenance, version and conflicting values before shared publication.
+P0
+Unreviewed material is not returned as authoritative shared knowledge; conflicts are surfaced to reviewers.
+EKR-005
+Support approval, rejection, quarantine, supersession and withdrawal.
+P0
+Every state change records reviewer, reason, timestamp and prior state.
+EKR-006
+Provide hybrid keyword and semantic retrieval filtered by manufacturer, exact model, variant, firmware and document status.
+P0
+Exact-model filters are applied before semantic ranking; citations point to source document and page/section.
+EKR-007
+Preserve document version history and effective dates.
+P0
+Older revisions remain auditable and can be selected for installations using earlier equipment/firmware.
+EKR-008
+Allow tenant-private documents and procedures without publishing them globally.
+P0
+Private records are retrievable only within the originating tenant and authorised installation context.
+EKR-009
+Detect duplicate or near-duplicate uploads using hashes and content similarity.
+P1
+Duplicate suggestions are shown; no automatic destructive merge occurs.
+EKR-010
+Support a correction and dispute workflow for extracted specifications.
+P1
+A correction is versioned, attributable and reviewable; the prior value remains auditable.
+EKR-011
+Track document rights and contribution terms.
+P0
+Publication is blocked where the contributor has not confirmed a permitted basis for sharing.
+EKR-012
+Expose repository coverage and quality metrics to platform administrators.
+P2
+Reports show model coverage, document freshness, unresolved conflicts and retrieval quality.
+
+
+Governance rule: uploading a document does not grant the platform unrestricted redistribution rights. The contributor must confirm an appropriate right to submit and share it. Where rights are unclear, the document may be used only within the contributor's tenant or held pending review. Manufacturer-authored public documentation should retain attribution and source metadata.
+2.3 Installer Customisation Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+INS-001
+Create an isolated tenant workspace for each installer/principal.
+P0
+Tenant-scoped data access is enforced server-side and covered by automated cross-tenant negative tests.
+INS-002
+Configure company profile, branding, support contacts and service regions.
+P0
+Customer portal and notifications display the tenant's approved brand configuration.
+INS-003
+Select equipment manufacturers and exact models from the shared catalogue.
+P0
+Tenant catalogue activation does not duplicate shared model records.
+INS-004
+Upload tenant-private procedures, commissioning checklists and policies.
+P0
+Private documents are available only to authorised tenant users and agents operating for that tenant.
+INS-005
+Configure customer communication channels and supported languages.
+P1
+Channel credentials are tenant-scoped and stored in a secrets manager; language availability is explicit.
+INS-006
+Configure autonomy levels, permitted actions and escalation contacts within platform safety limits.
+P0
+Tenant settings cannot weaken platform-level safety prohibitions.
+INS-007
+Configure warranty terms, service windows and support workflows.
+P1
+Policies are versioned and applied to cases according to effective dates.
+INS-008
+View tenant-level support, asset and service analytics.
+P1
+Reports are tenant-scoped and enforce role permissions.
+
+
+2.4 Customer and Installation Digital Twin Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+DT-001
+Create customer profiles and link one or more installations.
+P0
+A customer can have multiple sites/installations; each installation has a unique platform identifier.
+DT-002
+Capture as-built PV, inverter, battery, controller, protection and grid/generator configuration.
+P0
+Required fields are validated; unknown values can be explicitly marked unknown rather than guessed.
+DT-003
+Capture PV string topology, series/parallel arrangement, orientation, tilt and shading information.
+P0
+Topology can be represented per MPPT/string and checked against equipment limits.
+DT-004
+Capture equipment serial numbers, model variants, firmware, installation date and warranty details.
+P0
+Serial/model/firmware provenance and effective dates are retained.
+DT-005
+Store commissioning measurements and approved baseline performance.
+P0
+Baseline records include date, source, measurement method and responsible technician.
+DT-006
+Capture appliance inventory and usage profile.
+P0
+Loads support rated watts, surge characteristics where known, schedule, duty cycle and confidence/source.
+DT-007
+Store installation photographs, diagrams, reports and customer-submitted evidence.
+P1
+Files are access-controlled, malware-scanned and linked to the relevant installation/case.
+DT-008
+Maintain a versioned change history for equipment, settings and load additions.
+P0
+The system can reconstruct configuration as it existed at the time of a historical incident.
+DT-009
+Record missing, estimated and customer-reported fields distinctly.
+P0
+Agents and reports visibly distinguish measured, documented, estimated and user-reported values.
+
+
+2.5 Environmental and Solar Resource Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+ENV-001
+Resolve installation coordinates and local timezone from validated site location.
+P0
+Location access is permission-controlled; timezone is stored with the installation.
+ENV-002
+Retrieve current and historical weather for relevant diagnostic windows.
+P1
+Each observation includes provider, timestamp, units and quality/source metadata.
+ENV-003
+Retrieve solar irradiance/solar resource data suitable for yield modelling.
+P1
+The engine records whether data is measured, satellite-derived, forecast or proxy data.
+ENV-004
+Support panel orientation, tilt, temperature coefficient and derating inputs.
+P1
+Expected yield calculations use applicable model and environmental inputs, with assumptions shown.
+ENV-005
+Represent dust/soiling and shading as uncertain factors unless measured or confirmed.
+P1
+The AI must not state a dust or shading cause as fact without evidence.
+ENV-006
+Compare expected and observed generation over aligned time windows.
+P1
+Comparisons account for missing telemetry, time alignment and data quality.
+
+
+2.6 Telemetry and Equipment Integration Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+TEL-001
+Provide a canonical telemetry schema independent of manufacturer.
+P0
+Adapters map vendor-specific fields to canonical units, timestamps and measurement names.
+TEL-002
+Integrate with supported manufacturer cloud APIs and local gateways through adapters.
+P1
+Each integration documents supported models, permissions, polling limits and data gaps.
+TEL-003
+Support MQTT ingestion for approved gateways/devices.
+P1
+Devices authenticate individually; topic permissions prevent cross-device and cross-tenant publishing.
+TEL-004
+Capture PV, inverter, battery/BMS, grid, generator and load measurements where available.
+P1
+Unavailable fields are represented as unavailable, not fabricated or defaulted.
+TEL-005
+Track telemetry quality, freshness, gaps, outliers and clock drift.
+P0
+Every reading or batch can be assigned quality metadata; stale readings are not presented as live.
+TEL-006
+Support customer/technician manual readings and image-based OCR as lower-confidence sources.
+P1
+Manual/OCR readings retain source, timestamp and confidence and are not silently treated as telemetry.
+TEL-007
+Apply retention and aggregation policies to high-volume time-series data.
+P1
+Policies are configurable and do not remove records subject to active incident, warranty or legal hold.
+
+
+2.7 Engineering and Diagnostic Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+ENG-001
+Provide versioned deterministic functions for PV yield, battery autonomy, energy balance, load headroom and electrical limit checks.
+P0
+Functions have unit tests, engineering review, documented assumptions and version identifiers.
+ENG-002
+Calculate temperature-adjusted PV open-circuit voltage and validate string limits where required inputs exist.
+P0
+Checks use the exact module and inverter specifications and relevant temperature assumptions.
+ENG-003
+Check inverter continuous and surge capacity against known load characteristics.
+P0
+The result distinguishes measured, estimated and nameplate loads and explains uncertainty.
+ENG-004
+Calculate battery usable energy and autonomy using chemistry, permitted DoD, inverter losses and current load assumptions.
+P0
+Outputs are ranges where inputs are uncertain; no universal battery assumptions are applied.
+ENG-005
+Compare expected and actual output using aligned weather, equipment and telemetry data.
+P1
+The comparison discloses missing inputs and does not label modelled estimates as measured facts.
+ENG-006
+Provide equipment compatibility checks based on documented evidence and approved rules.
+P1
+Voltage matching alone cannot establish full compatibility; communications and manufacturer restrictions are considered.
+ENG-007
+Return calculation inputs, units, assumptions, source references and engine version.
+P0
+A reviewer can reproduce the result from the saved calculation record.
+ENG-008
+Prevent the language model from overriding hard engineering constraints.
+P0
+Constraint violations block the proposed action and are covered by adversarial tests.
+
+
+2.8 Agentic Customer Support Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+AI-001
+Classify incoming reports into safety, performance, availability, expectation, configuration, maintenance or unknown categories.
+P0
+Classification includes rationale and can be corrected by an authorised human.
+AI-002
+Run safety triage before ordinary troubleshooting.
+P0
+Safety signals trigger the approved emergency flow before further diagnostic questions.
+AI-003
+Retrieve the installation digital twin, exact equipment documents, relevant telemetry and weather context.
+P0
+The investigation records which sources were consulted and their freshness.
+AI-004
+Ask targeted follow-up questions to close material evidence gaps.
+P0
+Questions are prioritised; the system avoids unnecessary long questionnaires.
+AI-005
+Maintain multiple diagnostic hypotheses with supporting and contradicting evidence.
+P0
+The agent distinguishes confirmed facts from hypotheses and does not force a single root cause prematurely.
+AI-006
+Generate customer explanations in accessible language and supported languages.
+P1
+Technical claims link to evidence; safety translations are approved and tested.
+AI-007
+Offer only approved low-risk customer actions within platform and tenant policy.
+P0
+Actions are checked against safety policy and installation context before display.
+AI-008
+Create an escalation brief when confidence, safety or physical inspection criteria require it.
+P0
+Brief contains complaint, installation context, evidence, tests, hypotheses and escalation reason.
+AI-009
+Schedule follow-up and verify whether the issue was resolved.
+P1
+Follow-up outcomes are recorded and unresolved cases reopen or escalate according to policy.
+AI-010
+Support shadow mode and human approval before autonomous customer delivery.
+P0
+Tenant or platform can enable shadow mode; AI output is not sent to customers unless authorised.
+AI-011
+Record model, prompt, retrieval and diagnostic-engine versions for every case.
+P0
+An investigation can be audited and replayed to the extent source data remains available.
+AI-012
+Prevent unsupported certainty and require an insufficient-evidence response where necessary.
+P0
+Evaluation tests verify the agent says what is unknown and requests evidence or escalates.
+
+
+2.9 Safety and Intervention Policy
+Safety policy is a platform-level control and cannot be weakened by tenant customisation. The system must not instruct customers to open electrical enclosures, touch exposed conductors, alter wiring, bypass fuses/breakers/protection, defeat BMS safeguards, or perform live electrical work.
+Level
+Permitted activity
+Control
+L0 — Explain
+Explain system behaviour, weather effects, energy balance and documented fault meanings.
+Autonomous, evidence-grounded communication.
+L1 — Safe customer checks
+Collect readings/photos; observe displays from a safe distance; switch off discretionary loads; perform other explicitly approved low-risk actions.
+Only from approved procedures; stop if danger is observed.
+L2 — Remote configuration
+Change supported inverter schedules or operating parameters.
+Explicit customer/authorised installer approval, authenticated command path, manufacturer limits, pre/post checks, rollback where supported and audit log.
+L3 — Physical intervention
+Inspect wiring, replace components, open enclosures, test live circuits or repair equipment.
+Qualified technician only; create work order and provide diagnostic brief.
+
+
+Immediate escalation triggers include smoke, burning smell, arcing/sparking, exposed live conductors, water ingress into electrical equipment, swollen or venting batteries, unusual heat, suspected electric shock, repeated protective trips, ground/insulation faults and any manufacturer-defined critical alarm. The system should provide conservative emergency advice approved by qualified safety personnel and direct the customer to keep clear and contact emergency/qualified assistance as appropriate.
+Confidence scores are not safety permissions. A high-confidence diagnosis does not authorise a prohibited action. Emergency instructions must be specific to the situation and must not casually recommend operating switches or isolators where doing so could expose the customer to danger.
+2.10 Maintenance, Field Service and Warranty Requirements
+ID
+Requirement
+Priority
+Acceptance criteria
+FSM-001
+Create work orders from AI escalation or human support decisions.
+P1
+Work order links to case and installation and contains structured diagnostic evidence.
+FSM-002
+Assign work orders to technicians by region, skill, availability and installer rules.
+P2
+Assignment is auditable and can be manually overridden by authorised staff.
+FSM-003
+Allow technicians to record inspection findings, root cause, actions, parts and labour.
+P1
+Technician report is attributable, timestamped and linked to the installation.
+FSM-004
+Record customer confirmation and post-service outcome.
+P1
+Case closure requires a defined outcome or documented reason for closure.
+FSM-005
+Track warranty terms, serial numbers, proof of purchase and claims.
+P2
+Warranty status is derived from documented terms and dates; uncertain status is flagged.
+FSM-006
+Schedule preventive maintenance and customer reminders.
+P2
+Schedules are configurable by equipment, manufacturer guidance and installer policy.
+
+
+2.11 Analytics and Continuous Improvement
+Tenant dashboards: complaint volume, resolution time, remote resolution rate, repeat incidents, escalation reasons and customer satisfaction.
+Asset dashboards: generation trends, battery performance, availability, fault history and maintenance status.
+Platform dashboards: equipment model coverage, documentation freshness, integration health and diagnostic evaluation performance.
+Learning workflow: technician-confirmed root causes may be de-identified and used in controlled evaluation or shared knowledge proposals, subject to consent, rights and governance.
+Do not automatically train or modify production behaviour from individual conversations. Improvements require evaluation, approval and versioned release.
+3. User Journeys and Key Workflows
+3.1 Installer Onboarding and Customisation
+Installer registers and verifies its business account.
+Platform provisions an isolated tenant and default roles.
+Installer configures company identity, service regions, support contacts and customer channels.
+Installer selects equipment manufacturers and models from the shared catalogue.
+Installer uploads missing datasheets, manuals and private procedures.
+Shared documents enter the ingestion and validation workflow; private procedures remain tenant-scoped.
+Installer configures autonomy levels and escalation routing within platform safety limits.
+Installer invites staff and registers its first customers and installations.
+3.2 Customer Complaint to Resolution
+Customer contacts the installer-branded support channel and is authenticated or matched to an installation.
+Triage agent identifies the symptom and screens for immediate safety concerns.
+Context service retrieves the correct digital twin, equipment revisions, prior incidents and relevant documentation.
+Data gathering agent checks telemetry and environmental data availability and asks only material follow-up questions.
+Engineering services calculate expected performance and validate equipment/load constraints.
+Diagnostic agent maintains competing hypotheses and evidence.
+Resolution agent offers a safe explanation/action or requests further evidence.
+If unsafe, uncertain, recurrent or physical work is needed, escalation service creates a field diagnostic brief.
+Customer receives status updates and a follow-up check; technician-confirmed outcome is recorded.
+3.3 Equipment Document Contribution
+Contributor uploads a document and declares source, model, version and rights to submit.
+Ingestion service scans the file, extracts text/tables/figures and calculates file/content hashes.
+Classification service proposes manufacturer, category, model and document type.
+Validation service compares extracted values with existing records and identifies conflicts.
+Curator reviews the document and structured extraction.
+Approved version is published to the shared repository with provenance; rejected or uncertain content remains unpublished.
+Retrieval index is updated and all authorised tenants can query the approved model documentation.
+3.4 Field Escalation and Feedback
+Escalation creates a work order with structured evidence and a recommended inspection plan.
+Installer assigns a qualified technician.
+Technician reviews the brief before arrival and records findings after inspection.
+Actual root cause and corrective action are captured separately from the AI hypothesis.
+Case outcome is used for tenant analytics and, where permitted, controlled diagnostic evaluation.
+4. System Architecture Specification
+4.1 Architecture Overview
+The recommended initial implementation is a modular, API-first application with independently deployable integration and processing workers where operationally justified. Avoid premature microservice proliferation. Keep bounded modules and interfaces clear so high-volume telemetry, document processing and agent execution can be separated as scale and operational needs become measurable.
+Layer
+Responsibilities
+Primary components
+Experience / Channel
+Installer portal, customer portal, technician interface, WhatsApp and other messaging adapters.
+React/TypeScript web app; Capacitor mobile shell if required; channel webhooks.
+API and Identity
+Authentication, tenant resolution, authorisation, rate limits, API contracts.
+Backend API, identity provider, RBAC/ABAC, tenant context middleware.
+Domain Services
+Customer, installation, equipment, cases, work orders, warranty and configuration.
+Modular backend domains and transactional PostgreSQL.
+Shared Intelligence
+Equipment catalogue, document processing, search, RAG and knowledge governance.
+Object storage, metadata database, full-text search, pgvector, ingestion workers.
+Engineering and Diagnostics
+Calculations, constraints, diagnostic state machine, agent orchestration and policy gates.
+Deterministic calculation library, rules engine, agent orchestrator, evaluation service.
+Data and Integrations
+Weather, inverter APIs, BMS, meters, gateways and MQTT telemetry.
+Vendor adapters, message broker, ingestion workers, time-series store.
+Operations and Governance
+Audit, observability, secrets, model governance, backups and security.
+Central logs/metrics/traces, secrets manager, CI/CD, backup and restore.
+
+
+4.2 Logical Architecture Diagram
+CUSTOMER CHANNELS                 INSTALLER / TECHNICIAN WORKSPACE
+WhatsApp • Web • Mobile           Portal • Work orders • Analytics
+             |                                  |
+             +--------------- API GATEWAY / IDENTITY ----------------+
+                             Tenant context • RBAC/ABAC
+                                         |
+       +---------------- DOMAIN SERVICES / MODULAR BACKEND ----------+
+       | Customers | Installations/Digital Twins | Cases | Work Orders |
+       | Installer Config | Equipment Catalogue | Warranty | Consent   |
+       +---------------------------+----------------------------------+
+                                   |
+       +---------------------------+----------------------------------+
+       |                    INTELLIGENCE PLANE                         |
+       |  Solar Orchestrator                                           |
+       |   | Triage | Context | Equipment | Weather | Load/Performance |
+       |   | Diagnostic | Resolution | Escalation | Follow-up          |
+       |  Policy/Safety Gate  <----> Deterministic Engineering Engine  |
+       |  RAG Retrieval       <----> Shared + Tenant Knowledge         |
+       +---------------------------+----------------------------------+
+                                   |
+       +---------------------------+----------------------------------+
+       |                       DATA PLANE                              |
+       | PostgreSQL | Object Storage | Vector/Full-text Index           |
+       | Time-series Telemetry | Audit/Event Store | Cache              |
+       +---------------------------+----------------------------------+
+                                   |
+       +---------------------------+----------------------------------+
+       |                 EXTERNAL INTEGRATION PLANE                    |
+       | Weather / Solar Resource | Inverter APIs | BMS | MQTT/EMQX     |
+       | Smart Meters | WhatsApp Provider | SMS/Email/Voice             |
+       +---------------------------------------------------------------+
+4.3 Recommended Technology Baseline
+Concern
+Recommended baseline
+Notes / decision criteria
+Web frontend
+React + TypeScript + Tailwind
+Installer and customer portals; role-aware navigation.
+Mobile
+Capacitor initially; native components only where necessary
+Reuse web experience; support camera, notifications and offline evidence capture.
+Backend
+Python FastAPI modular application
+Strong ecosystem for engineering calculations, data processing and AI integration.
+Primary database
+PostgreSQL
+Transactional records, tenant-scoped schemas/rows, metadata and audit references.
+Vector retrieval
+pgvector plus PostgreSQL full-text search
+Hybrid retrieval with exact model/variant filters; evaluate dedicated search only if scale requires.
+Time-series
+PostgreSQL partitioning initially; TimescaleDB where operationally justified
+Select based on telemetry volume, retention and query profile.
+Object storage
+Cloud object storage with private buckets
+Original PDFs, images, videos, reports and derived artifacts.
+Agent orchestration
+LangGraph or a controlled custom state machine
+Use durable state, explicit tool permissions and deterministic transitions.
+Engineering calculations
+Versioned Python package/service
+Pure functions, unit-aware inputs, reviewed formulas and regression tests.
+Messaging / IoT
+MQTT broker such as EMQX plus webhook adapters
+Per-device identity, topic ACLs, TLS and message validation.
+Weather
+Provider adapter supporting weather and irradiance services
+Do not hard-code one provider; store source and data quality.
+AI models
+Model-provider abstraction; OpenAI API as an initial option
+No model is the authority for equipment limits or safety policy.
+Observability
+Structured logs, metrics, traces and alerting
+Include tenant-safe correlation IDs and redact personal/secret data.
+
+
+4.4 Deployment Topology
+Deploy the application in a cloud environment with separate runtime identities for the public API, background workers, document ingestion, telemetry ingestion and scheduled jobs. Use private networking and managed services where practical. Store credentials in a secrets manager, not source code or client applications.
+Public edge: HTTPS load balancer/WAF or managed ingress, rate limiting and webhook verification.
+Application runtime: API service and worker services with least-privilege service identities.
+Data services: managed PostgreSQL, private object storage, secrets manager and telemetry storage.
+Async processing: queue/event bus for document ingestion, telemetry processing, notifications and durable agent tasks.
+External connectivity: outbound allowlists where feasible; webhook endpoints verify signatures and replay protections.
+Environments: development, staging and production with separate data, credentials and tenant test fixtures.
+Resilience: database backups, point-in-time recovery where supported, object versioning and tested restore procedures.
+5. Data Architecture
+5.1 Core Domain Entities
+Entity
+Purpose / key relationships
+Tenant
+Installer/principal workspace; owns users, customers, installations, policies and private knowledge.
+TenantUser / RoleGrant
+User membership and role/attribute permissions within a tenant.
+Customer
+Customer identity, contact preferences, consent and tenant relationship.
+Installation
+Physical site and system identity; belongs to a tenant and customer.
+EquipmentInstance
+Installed component linked to shared equipment model; includes serial, firmware, install date and status.
+EquipmentModel
+Canonical manufacturer/model/variant record in shared catalogue.
+EquipmentDocument
+Original document metadata, source, rights, version, validation and publication state.
+DocumentPassage / ExtractedSpec
+Indexed text, tables and structured specification values with page-level provenance.
+InstallationTopology
+PV strings, MPPT mapping, battery banks, AC/DC connections and system relationships.
+LoadItem / LoadProfile
+Appliances, power characteristics, schedule and measured/estimated usage.
+CommissioningRecord
+As-built measurements, tests, settings and acceptance evidence.
+TelemetryPoint / TelemetryBatch
+Time-stamped canonical measurements and quality metadata.
+WeatherObservation
+Location/time weather and irradiance observations with provider and data type.
+SupportCase / Conversation
+Customer complaint, messages, status, category and linked installation.
+DiagnosticRun / Hypothesis / Evidence
+Agent run, competing causes, supporting/contradicting evidence and confidence.
+CalculationRun
+Engineering function, inputs, outputs, assumptions and version.
+WorkOrder / TechnicianReport
+Field assignment, findings, root cause, action, parts and outcome.
+WarrantyRecord
+Coverage, terms, dates, proof and claim state.
+AuditEvent
+Security-sensitive actions, document governance, configuration changes and remote commands.
+RemoteCommand
+Proposed and approved remote setting change, target, validation, execution result and rollback data.
+
+
+5.2 Tenant Isolation and Shared Data Boundaries
+Use a shared platform database with explicit tenant ownership and row-level security or an equivalently strong server-enforced isolation strategy. Tenant identifiers must be derived from authenticated membership, not trusted from arbitrary client-supplied values. All background jobs and agent tools must carry an authenticated tenant context.
+Shared equipment records are platform-owned and read-only to ordinary tenant users. Contributions are submitted as tenant-attributed records and become global only after governance approval. Tenant-private knowledge and installation data are never included in global retrieval indexes unless explicitly de-identified, permitted and approved for a defined purpose.
+Cross-tenant analytics must use aggregated/de-identified data and must be subject to minimum cohort thresholds and privacy review. Platform support access to tenant content should be exceptional, purpose-limited, logged and governed.
+5.3 Data Provenance and Quality
+Every important value should record source type: manufacturer document, commissioning measurement, device telemetry, weather provider, technician observation, customer statement, OCR extraction or model estimate.
+Store units, timestamp, timezone, measurement location, model/firmware applicability and quality status.
+Do not overwrite historical configuration; use effective-dated versions or immutable change records.
+Keep original source files and extracted values linked so a reviewer can trace a diagnosis back to evidence.
+Distinguish absent, unknown, stale, invalid and zero values. These states are not interchangeable.
+5.4 Suggested Core API Resources
+Resource
+Example operations
+/tenants
+Create tenant; update workspace settings; manage tenant membership.
+/equipment-manufacturers and /equipment-models
+Search approved global catalogue; retrieve model and variant specifications.
+/knowledge-submissions
+Upload document; inspect extraction; submit for review; retrieve status.
+/customers and /installations
+Create and manage tenant-owned customer/site/digital twin records.
+/installations/{id}/configuration
+Read current and historical as-built configuration.
+/telemetry/{installation_id}
+Query measurements, freshness and quality flags.
+/support-cases
+Create case, add messages/evidence, retrieve status and customer-visible findings.
+/diagnostic-runs
+Start, inspect and review diagnostic investigation.
+/work-orders
+Create, assign and update field work.
+/remote-commands
+Propose, approve, execute and inspect permitted remote configuration changes.
+/webhooks/{provider}
+Receive authenticated provider callbacks and device events.
+
+
+API implementation must include schema validation, pagination, idempotency for write operations, rate limits, tenant authorisation and consistent error contracts. Remote commands and financial/operationally consequential actions must not be exposed as generic unrestricted endpoints.
+6. Agent and Diagnostic Orchestration Specification
+6.1 Orchestrator Responsibilities
+Create a durable diagnostic session linked to a support case and installation.
+Run safety triage before ordinary diagnosis.
+Select specialist tools and agents based on symptom and evidence availability.
+Enforce tool permissions, tenant boundaries and data minimisation.
+Maintain an evidence ledger and diagnostic hypotheses.
+Invoke deterministic engineering calculations where required.
+Require explicit approval for controlled actions.
+Produce a customer explanation or escalation packet.
+Persist model, prompt, retrieval and calculation versions for audit.
+6.2 Specialist Agents and Tool Boundaries
+Agent
+Allowed tools / data
+Must not do
+Triage
+Complaint text/media classification; safety rules; customer/installation match.
+Continue ordinary troubleshooting after a critical safety trigger.
+Context/Data Gathering
+Read authorised digital twin, case history, docs, telemetry and weather; ask customer questions.
+Invent missing configuration or represent stale data as current.
+Equipment Intelligence
+Search approved exact-model manuals, fault codes, extracted specs and compatibility records.
+Use a similar model's specification as if exact; override source hierarchy.
+Environmental Intelligence
+Retrieve weather/irradiance; call yield model with required inputs.
+Assert soiling/shading or weather as a confirmed cause without evidence.
+Load/Performance
+Read measured load/telemetry; call energy and autonomy calculations.
+Treat appliance nameplate estimates as measured consumption.
+Diagnostic
+Create and rank hypotheses using evidence and calculation outputs.
+Change equipment settings or issue physical repair instructions.
+Resolution
+Generate safe customer-facing explanation and approved L0/L1 steps.
+Generate unapproved electrical procedures or exceed policy.
+Escalation/Maintenance
+Create work orders, assign permitted queues, schedule follow-ups.
+Close safety-critical cases without required human disposition.
+
+
+6.3 Diagnostic State Machine
+State
+Entry / action
+Exit condition
+RECEIVED
+Complaint received and linked to customer/installation.
+Identity and case established or clarification requested.
+SAFETY_SCREEN
+Check text, voice and image evidence for hazards and critical alarms.
+Safe to continue, or emergency escalation.
+CONTEXT_ASSEMBLY
+Load digital twin, equipment revisions, history, docs and available telemetry/weather.
+Sufficient context or evidence gaps identified.
+EVIDENCE_GATHERING
+Ask targeted questions or request display/photo/manual reading.
+Required evidence obtained, customer unavailable or escalation threshold reached.
+ENGINEERING_ANALYSIS
+Run deterministic calculations and constraints.
+Outputs and assumptions recorded.
+HYPOTHESIS_TESTING
+Compare probable causes and evidence for/against each.
+Supported explanation, unresolved uncertainty or escalation.
+SAFE_RESOLUTION
+Provide explanation and approved low-risk actions.
+Customer confirms resolution, follow-up pending or unresolved.
+ESCALATED
+Create diagnostic brief/work order and notify authorised staff.
+Human accepts, resolves or returns for additional evidence.
+FOLLOW_UP
+Check outcome and monitor relevant measures.
+Resolved/closed or case reopened/escalated.
+CLOSED
+Record outcome, disposition and learning eligibility.
+Reopen only through defined policy.
+
+
+6.4 Evidence and Confidence Model
+Each diagnostic assertion should be tagged as one of: measured fact, manufacturer-documented fact, commissioning record, technician-confirmed fact, customer-reported fact, modelled estimate, inference or hypothesis. Confidence should reflect evidence quality, freshness, source reliability, consistency and competing explanations—not merely the language model's self-reported certainty.
+A diagnostic result should include: symptom, likely causes, supporting evidence, contradicting evidence, missing evidence, calculation references, source citations, confidence band, safe next step and escalation rationale. Confidence thresholds must be calibrated using labelled field cases and evaluated by symptom class.
+6.5 RAG Source Hierarchy
+Exact manufacturer documentation applicable to the exact model/variant and relevant firmware/revision.
+Approved manufacturer compatibility bulletins and technical notices.
+Installation-specific commissioning records and as-built configuration.
+Verified telemetry and validated sensor readings.
+Technician-confirmed service history.
+Approved installer procedures and policies.
+Curated general engineering references.
+Customer statements and unverified external content, clearly labelled as such.
+If sources conflict, the agent must disclose the conflict and request review rather than silently select a convenient answer. Exact model/variant filtering is mandatory before semantic ranking.
+6.6 Remote Configuration Command Protocol
+Remote configuration is not part of the first autonomous MVP. When introduced, it must use a separate command service and approval workflow.
+Agent proposes a specific parameter change with reason, current value, proposed value, manufacturer source and expected effect.
+Policy engine validates model/firmware applicability, permitted range, tenant policy and safety constraints.
+Customer or authorised installer explicitly approves the exact change.
+Command service authenticates the device/provider, checks freshness and idempotency, then executes.
+System verifies acknowledgement and post-change telemetry; failed or unexpected results trigger rollback where supported or human escalation.
+Every proposal, approval, command, response and resulting state is immutably audited.
+7. Security, Privacy, Safety and Governance
+7.1 Security Requirements
+Strong authentication for installers and staff; support MFA for privileged roles.
+Role- and attribute-based access control with tenant-scoped authorisation.
+Server-side tenant context enforcement and automated cross-tenant isolation tests.
+Encryption in transit and at rest; managed keys and rotation policies.
+Secrets stored in a secrets manager; never embedded in frontend bundles, prompts or logs.
+Webhook signature validation, timestamp/replay protection and idempotent event handling.
+Per-device credentials and MQTT topic ACLs; certificate-based identity where feasible.
+File upload validation, malware scanning, content-type verification and safe PDF processing.
+Prompt-injection defences: treat retrieved documents and customer uploads as untrusted data, not instructions.
+Rate limiting, abuse detection, audit trails and secure administrative access.
+Regular vulnerability scanning, dependency updates, penetration testing and incident response.
+7.2 Privacy and Data Governance
+Collect only customer and site information needed to provide the service.
+Obtain and record consent or other valid basis for communications, telemetry connections, images and location processing.
+Define data controller/processor roles contractually between platform and installer.
+Define retention, deletion, export and legal-hold rules for customer records, conversations, telemetry and evidence.
+Do not use identifiable customer data to train shared models by default.
+Use de-identification and approval before cross-tenant analytics or shared case learning.
+Provide tenant-level data export and controlled deletion workflows subject to legal and contractual obligations.
+7.3 AI Governance
+Version prompts, models, tools, retrieval indexes and diagnostic policies.
+Maintain test suites for normal, ambiguous, adversarial and safety-critical scenarios.
+Evaluate hallucination, source citation accuracy, model/variant matching, calculation correctness and unsafe-action refusal.
+Use shadow mode and human review before enabling autonomous resolution for each complaint category.
+Provide an emergency kill switch to disable autonomous customer actions or a specific integration.
+Monitor drift and regressions after model, prompt, document or engineering-rule changes.
+8. Non-Functional Requirements
+ID
+Quality attribute
+Requirement / target for initial production design
+NFR-001
+Availability
+Target 99.5% monthly availability for core support APIs after MVP; define exclusions and service credits contractually.
+NFR-002
+Performance
+Typical non-agent API reads target p95 under 500 ms under agreed load; agent response time is measured separately by workflow.
+NFR-003
+Scalability
+Scale API, document workers, telemetry ingestion and agent workers independently.
+NFR-004
+Durability
+Use durable queues/state for long-running diagnostics, document processing and notifications; retry safely with idempotency.
+NFR-005
+Observability
+Structured logs, metrics, traces, correlation IDs and alerting across each case and integration.
+NFR-006
+Data integrity
+Use transactions for critical domain changes; immutable audit records for approvals and remote commands.
+NFR-007
+Accessibility
+Customer and installer interfaces should target WCAG 2.1 AA for core workflows.
+NFR-008
+Internationalisation
+Support timezone-aware timestamps, metric units, locale-aware messaging and future multi-currency/region settings.
+NFR-009
+Maintainability
+Modular codebase, documented API contracts, automated tests and versioned migrations.
+NFR-010
+Recoverability
+Define RPO/RTO by data class; test database and object-storage restoration.
+NFR-011
+Security
+No known critical/high vulnerabilities at release; conduct independent testing before broad commercial launch.
+NFR-012
+Explainability
+Customer-facing diagnostic claims must be traceable to evidence or clearly labelled as estimates/hypotheses.
+
+
+Targets above are initial engineering objectives, not a guarantee. They must be refined after expected tenant count, installation count, telemetry frequency, message volume and budget are agreed.
+9. Testing and Acceptance Strategy
+9.1 Test Layers
+Unit tests: engineering formulas, unit conversions, equipment limit checks, policy rules and tenant resolution.
+Integration tests: database access controls, document ingestion, weather adapters, inverter APIs, MQTT and messaging providers.
+Contract tests: canonical telemetry mapping and external provider schema changes.
+End-to-end tests: installer onboarding, document contribution, installation registration, complaint, diagnosis, escalation and technician closure.
+Security tests: cross-tenant access, privilege escalation, webhook replay, prompt injection, malicious uploads and secrets exposure.
+AI evaluation: exact-model retrieval, citation correctness, evidence separation, uncertainty handling and safe refusal.
+Field validation: shadow-mode comparison with technician-confirmed root causes across representative equipment and regions.
+9.2 Release Acceptance Gates
+Gate
+Minimum acceptance condition
+Tenant foundation
+Cross-tenant negative tests pass; privileged access and audit are operational.
+Knowledge repository
+Exact-model search, provenance, document versioning, rights declaration and curator approval work end-to-end.
+Digital twin
+A technician can reconstruct the as-built system and historical configuration for a test installation.
+Diagnostic MVP
+Case workflow retrieves installation context, asks targeted questions, cites applicable sources and records uncertainty.
+Safety
+All critical safety scenarios trigger approved escalation; prohibited instructions are blocked in adversarial tests.
+Engineering
+Calculation functions pass reviewed test vectors and return reproducible inputs/outputs.
+Autonomous pilot
+Only approved L0/L1 case classes are enabled after shadow-mode evaluation and human sign-off.
+Telemetry pilot
+Readings are authenticated, correctly mapped, quality-labelled and visibly distinguish stale/missing data.
+Production launch
+Monitoring, backups, restore test, incident response, support ownership and rollback procedures are complete.
+
+
+10. Delivery Roadmap and MVP Definition
+Phase
+Deliverables
+Exit criteria
+0 — Discovery and validation
+Installer interviews, target hardware shortlist, safety review, data model validation, channel/provider choices, success baselines.
+Approved PRD, architecture decisions, pilot partners and measurable acceptance plan.
+1 — SaaS foundation
+Tenant lifecycle, identity/RBAC, installer workspace, customer and installation registry, audit foundation.
+Secure tenant isolation and usable installer onboarding.
+2 — Shared knowledge
+Manufacturer/model catalogue, document upload, extraction, validation, versioning, hybrid search and private knowledge.
+Approved exact-model manuals retrievable with citations; tenant-private documents isolated.
+3 — Digital twin and support MVP
+As-built configuration, load profile, customer web/WhatsApp intake, case management, safety triage, RAG and escalation.
+End-to-end case diagnosis using uploaded/manual evidence; human review enabled.
+4 — Engineering and weather
+PV/battery/load calculation library, weather/irradiance adapters, expectation-vs-reality diagnostics.
+Reviewed calculation suite and explainable performance comparisons.
+5 — Telemetry
+Initial inverter integrations, canonical telemetry, device identity, time-series storage and alerts.
+Reliable data for selected pilot equipment; freshness and quality visible.
+6 — Field operations
+Work orders, technician app/portal, service findings, warranty and follow-up.
+Closed-loop field resolution and confirmed root-cause records.
+7 — Predictive and scale
+Anomaly detection, predictive maintenance, broader manufacturer coverage, advanced analytics and regional expansion.
+Measured predictive value and operational readiness at larger scale.
+
+
+10.1 Recommended MVP Boundary
+The MVP should not wait for universal inverter API coverage. It should deliver useful support using the shared equipment repository, accurate installation digital twins, customer-submitted evidence, a small set of deterministic calculations, weather context and human-reviewed escalation.
+Recommended MVP capabilities:
+Installer tenant registration and workspace customisation.
+Shared manufacturer/model catalogue with governed datasheet/manual upload.
+Tenant-private procedures and knowledge.
+Customer and installation digital twin registration.
+Appliance/load inventory and commissioning baseline.
+Customer web chat and one priority messaging channel (WhatsApp if provider access and policy allow).
+Safety triage and controlled diagnostic workflow.
+Exact-model RAG with source citations.
+Initial calculations for battery autonomy, load headroom and basic PV energy expectation.
+Case management, technician escalation brief and human review.
+Shadow mode and diagnostic evaluation records.
+Defer broad remote inverter control, universal telemetry, predictive failure claims and autonomous resolution of complex hardware faults until integration quality and field validation justify them.
+11. Product Metrics and Operational KPIs
+Metric
+Definition / measurement
+Remote resolution rate
+Cases closed without physical visit, segmented by symptom and verified outcome.
+AI diagnostic agreement
+Share of cases where technician-confirmed root cause matches or includes the AI's ranked hypotheses.
+First useful response time
+Time from complaint receipt to a response that contains relevant next steps or a clear evidence request.
+Time to resolution
+Elapsed time from case creation to verified closure.
+Repeat incident rate
+Share of installations with recurrence of the same or related issue within a defined period.
+Escalation precision
+Share of escalated cases judged to require human/physical intervention.
+Unsafe guidance rate
+Confirmed unsafe or prohibited guidance incidents; target zero.
+Knowledge retrieval success
+Rate of queries retrieving the correct exact-model/version source with valid citations.
+Document freshness
+Share of active equipment models with current applicable documentation.
+Telemetry freshness
+Share of expected readings arriving within configured freshness windows.
+Customer satisfaction
+Post-case rating and qualitative feedback.
+Avoided site visits
+Installer-validated visits that were not required after remote resolution.
+
+
+Targets should be set after a pilot baseline. Do not claim a fixed percentage of complaints or site visits will be eliminated before field evidence exists.
+12. Risks, Dependencies and Mitigations
+Risk / dependency
+Impact
+Mitigation
+Incomplete or inaccurate as-built records
+Wrong diagnosis or unsafe recommendation.
+Required-field validation, commissioning capture, explicit unknowns and technician verification.
+Incorrect document/model matching
+Wrong electrical limits or fault interpretation.
+Exact model/variant matching, provenance, curator review and conflict handling.
+Copyright/licensing restrictions
+Shared repository exposure or takedown risk.
+Contributor rights declaration, controlled publication, source attribution and takedown workflow.
+Inconsistent vendor APIs
+Telemetry gaps or broken integrations.
+Adapter architecture, provider contracts, health monitoring and manual fallback.
+Weather data resolution/accuracy
+Misleading yield comparisons.
+Source-quality labels, local calibration and uncertainty ranges.
+LLM hallucination or prompt injection
+Unsafe or incorrect support.
+RAG grounding, tool allowlists, untrusted-document handling, deterministic constraints and evaluations.
+Customer-provided image/OCR error
+Incorrect code or reading.
+Show extracted value for confirmation; retain OCR confidence and source image.
+Poor connectivity
+Delayed data and customer support.
+Asynchronous queues, low-bandwidth channel flows, cached read-only context and clear stale-data notices.
+Over-automation too early
+Safety incidents and loss of trust.
+Shadow mode, case-class rollout, approval gates and emergency disablement.
+Telemetry scale and cost
+High storage/processing cost.
+Sampling policy, tiered retention, aggregation and workload sizing.
+Cross-tenant data leakage
+Severe privacy and commercial harm.
+Server-side tenant enforcement, RLS, isolation tests, least privilege and audit.
+
+
+13. Open Decisions Requiring Product Owner Approval
+The following decisions are deliberately left open rather than silently assumed. They should be resolved during Phase 0 discovery.
+Decision
+Recommended starting position
+Why it matters
+Product name and brand
+Use “Solar Intelligence Platform” as working title.
+Final naming, domain and brand identity remain to be approved.
+Initial geography
+Nigeria-first pilot, architecture region-neutral.
+Determines languages, weather sources, regulations, data residency and messaging providers.
+Initial customer segment
+Small-to-mid-sized installers serving residential and SME systems.
+Keeps MVP workflows and onboarding manageable.
+Initial equipment coverage
+Select a short list based on pilot installers' actual installed base.
+Avoids broad catalogue work before usage evidence.
+First customer channel
+Web chat plus WhatsApp where provider approval is available.
+WhatsApp adoption is attractive, but provider onboarding, template and messaging policies apply.
+Cloud provider and region
+Select after cost, data residency, operational skills and existing infrastructure review.
+Avoids prematurely coupling the product to one cloud.
+Shared document licensing
+Require contributor rights declaration and curator approval.
+Essential for a lawful and trusted shared repository.
+Commercial packaging
+Base subscription plus installation/device tiers; enterprise/white-label options.
+Pricing requires customer discovery and cost modelling.
+Remote configuration
+Exclude from MVP; later introduce as explicit opt-in capability.
+High consequence and requires robust command security and rollback.
+Autonomy thresholds
+Begin in shadow mode; calibrate by complaint class.
+Thresholds must be evidence-based, not arbitrary global percentages.
+
+
+14. Definition of Done for the Product Baseline
+The product vision, personas, scope, non-goals and principal workflows are approved.
+Shared equipment knowledge governance and tenant/private data boundaries are approved.
+Digital twin data requirements and provenance model are approved.
+Safety intervention levels and prohibited actions are approved by qualified technical/safety reviewers.
+Initial manufacturer/model shortlist and pilot installers are identified.
+Cloud, database, messaging and weather provider decisions are documented.
+Engineering formulas and calculation test vectors have named technical owners.
+MVP acceptance criteria and field evaluation plan are measurable.
+Security, privacy, document rights and operational responsibilities are assigned.
+Appendix A — Initial Diagnostic Scenario Catalogue
+Scenario
+Key evidence to gather
+Potential diagnostic branches
+Battery runtime reduced
+SOC trend, battery current/voltage, usable capacity, load timeline, charge history, BMS alarms.
+Load growth; inadequate recharge; battery degradation; incorrect SOC calibration; BMS protection; configuration.
+Low solar generation
+PV power/voltage/current per MPPT, irradiance, temperature, orientation, shading/soiling evidence, inverter status.
+Weather-limited; shading/soiling; string mismatch; disconnected string; MPPT/inverter issue; measurement gap.
+Inverter trips under load
+Load watts/VA, surge events, inverter rating, temperature, fault code, grid/gen status.
+Overload; motor starting surge; overheating; short/earth fault; grid abnormality; equipment fault.
+Battery not reaching full charge
+PV input, charge current, charge settings, battery limits, BMS state, daily energy balance.
+Insufficient harvest; charge-current limit; configured SOC ceiling; BMS restriction; battery fault; telemetry error.
+System shuts down at night
+Battery SOC/voltage, low-voltage cutoff, load profile, battery temperature, inverter event log.
+Energy deficit; excessive load; battery capacity loss; cutoff/configuration; BMS protection.
+Unexpected high grid/generator use
+Energy source priority, PV generation, load demand, battery SOC, grid/gen availability and settings.
+Insufficient PV; load exceeds design; schedule/priority setting; equipment fault; customer expectation.
+
+
+Appendix B — Minimum Evidence Record for a Diagnostic Claim
+Field
+Description
+Claim
+Plain-language statement of the finding or hypothesis.
+Claim type
+Measured fact, documented fact, estimate, inference or hypothesis.
+Installation context
+Installation ID and configuration revision used.
+Evidence references
+Telemetry IDs, document/version/page, weather record, customer statement or technician record.
+Time window
+Relevant start/end timestamps and timezone.
+Calculation
+Function name/version, inputs, units, assumptions and outputs, where applicable.
+Supporting / contradicting evidence
+Evidence for and against the claim.
+Confidence band
+Calibrated confidence category and reason.
+Safety classification
+Applicable safety status and permitted next action.
+Disposition
+Customer guidance, further data request, human review or work order.
+
+
+Appendix C — Glossary
+Term
+Definition
+As-built configuration
+The actual equipment and topology installed at the customer's site, not merely the original proposal.
+Digital twin
+Versioned digital representation of an individual solar installation and its operational history.
+RAG
+Retrieval-Augmented Generation; retrieves relevant source material to ground model responses.
+MPPT
+Maximum Power Point Tracking; inverter/charge-controller function for extracting PV power.
+BMS
+Battery Management System; monitors and protects battery operation.
+SOC
+State of Charge; estimated remaining battery charge.
+DoD
+Depth of Discharge; portion of battery capacity used.
+Telemetry
+Time-stamped operational measurements from equipment or monitoring devices.
+Plane-of-array irradiance
+Solar irradiance incident on the plane of the PV modules.
+Tenant
+An installer/principal's isolated workspace within the shared SaaS platform.
+
+
+
+DETAILED IMPLEMENTATION SPECIFICATION
+Onboarding • Identity • Subscriptions • Tenant Provisioning • Progressive Web Application
+Solar Intelligence Hub | Version 1.1 | 20 November 2026
+Document status and relationship to Version 1.0
+This document extends the baseline Product Requirements Document and System Architecture Specification (v1.0). The original product scope, solar Digital Twin, shared equipment knowledge governance, deterministic engineering calculations, diagnostic-agent safety boundaries and core architecture remain in force unless expressly refined below. This addendum makes the commercial, identity, onboarding, subscription, tenant-provisioning and PWA requirements implementation-ready.
+The selected product identity for this specification is Solar Intelligence Hub. NORA is the proposed independent AI-agent identity. Brand names remain subject to trademark, company-name and domain clearance.
+Decision
+Approved product direction
+Customer commercial model
+Direct customer subscriptions. A customer account has its own subscription and entitlement; an installer organisation subscription does not automatically pay for or unlock the customer's personal account.
+PWA branding
+Both: a central Solar Intelligence Hub PWA and optional organisation-branded PWA experiences for eligible enterprise tenants. Shared application code and services; tenant-specific branding and origin configuration.
+Organisation trial
+14 calendar days for an eligible new organisation. Trial starts when the organisation workspace is provisioned, not merely when an email address is registered.
+Identity model
+One platform user identity can use multiple verified sign-in methods and participate in multiple organisations. Organisation membership and customer-to-installation access are separate grants.
+Architecture principle
+Modular API-first backend, managed relational database, object storage, background workers and provider adapters. Do not prematurely split into microservices.
+
+
+1. Product scope and actors
+1.1 Account and billing principals
+Actor / principal
+What it represents
+Billing relationship
+Platform operator
+The SaaS operator, global policy, plans, shared equipment repository, tenant governance and platform support.
+Owns platform-level commercial configuration; not a tenant subscription.
+Installer / energy organisation
+A tenant business workspace containing staff, customers, installations, service cases, work orders and tenant-specific configuration.
+Organisation subscription with a 14-day trial, then paid plan or contracted enterprise entitlement.
+Individual solar customer
+A person who owns, leases or is authorised to monitor one or more installations and use customer-facing support.
+Separate direct customer subscription. It is not bundled automatically into an installer organisation plan.
+Organisation member
+A platform user with a role and permissions inside a particular organisation.
+Covered by organisation plan limits/seat rules; the person's identity remains platform-wide.
+Technician / contractor
+A person assigned to specific work orders or installations, possibly across more than one organisation.
+Access is granted by assignment and organisation membership; no implied access to all tenant records.
+
+
+1.2 Dual-role user support
+A person may be both an organisation member and an individual customer. The platform must not create duplicate user identities merely because the person uses the same email or phone in different contexts. The user selects or is routed to an authorised workspace after authentication. Each context has its own permissions and, where applicable, its own subscription.
+1.3 Commercial boundary
+An organisation subscription pays for organisation workspace capabilities, staff seats, installation/asset operations and agreed usage limits.
+A customer's direct subscription pays for the customer's own account-level customer experience, such as personal system insights, NORA interactions, history, alerts or premium support, according to the selected plan.
+An organisation may maintain operational installation records and service cases under its own subscription even if the end customer has not purchased a direct customer subscription. The customer's login access to those records remains governed by an explicit customer entitlement and installation-access grant.
+Do not make payment to an installer a proxy for customer payment, or customer payment a proxy for installer staff access.
+No customer subscription is assumed to have a free trial. Customer trials, free tiers, grace periods and included usage must be explicitly configured as commercial policy before launch.
+2. User journeys and onboarding requirements
+2.1 Entry points
+Entry point
+Expected route
+Public website / central PWA
+Visitor chooses Sign up or Sign in, then selects customer or organisation purpose after identity verification.
+Organisation invitation
+Invitee opens a single-use or bounded-use invitation, authenticates, verifies required contact methods and accepts the organisation role.
+Customer installation invitation
+Customer receives a secure claim link, authenticates, verifies identity and accepts access to a specific installation or customer relationship.
+Organisation-branded PWA/domain
+Tenant-branded entry page resolves the tenant from a verified custom-domain mapping; it must not grant membership merely because the visitor knows the domain.
+Technician assignment
+Existing user receives an assignment notification and must authenticate before viewing the assigned work order.
+
+
+2.2 Self-registration flow
+Display clear account-purpose choices: (a) create an installer / energy organisation, (b) register as an individual solar customer, or (c) accept an invitation.
+Allow Google OIDC, email-and-password, or phone-number OTP as initial sign-in methods. The selected method creates or authenticates one platform user identity.
+Verify the selected contact method. Track email_verified_at and phone_verified_at independently; one must never imply the other.
+Collect the minimum user profile: display name, country/locale, preferred language and optional profile details. Avoid collecting business or installation data before the user selects an account purpose.
+For an organisation, collect the minimum organisation profile, create a pending organisation, verify owner contact details, then provision the workspace and start the 14-day trial.
+For an individual customer, create the customer profile and guide the user to add/claim an installation or request an invitation. Present available customer plans and disclose paid features before checkout.
+For invited users, validate the invitation server-side, confirm intended email/phone or approved identity binding, then create the membership or installation-access grant.
+Record acceptance of terms, privacy notice and relevant communication consents with version, timestamp, locale and evidence.
+2.3 Progressive organisation onboarding
+Organisation creation and workspace provisioning must not depend on completing every optional setup field. Use a staged checklist with resumable progress.
+Stage
+Required information / action
+Provisioning effect
+Business identity
+Legal or trading name, country, business email and owner identity.
+Create organisation record and owner membership.
+Operating profile
+Business type, service regions, time zone, language and currency.
+Set tenant defaults; do not infer country from IP as authoritative.
+Branding
+Logo, display name, colours and optional domain.
+Create tenant brand profile; validate uploaded assets.
+Service setup
+Technician count, service workflow, support contacts and escalation policy.
+Create default queues, roles and notification rules.
+Equipment catalogue
+Brands/models supported; optional datasheet contribution.
+Create tenant equipment preferences; submissions enter governed ingestion.
+First installation
+Customer, equipment, configuration, commissioning date and evidence.
+Create installation Digital Twin in draft/commissioning state.
+Billing
+Plan, billing cycle, payment method or enterprise contract.
+Set trial or subscription state and entitlements.
+
+
+2.4 Customer onboarding and installation claim
+Customer may self-register without an installer invitation, but cannot view a private installation until ownership/authorisation is verified.
+An installer-created customer record is not itself proof that the person who claims it is the rightful customer.
+Use expiring claim tokens, verified contact matching, and an explicit installer approval path for mismatches or disputed ownership.
+A customer may have access to multiple installations and may have relationships with more than one installer organisation.
+Installation access must support owner, co-owner, tenant/occupant, facility manager and other defined relationship types, each with a bounded permission set.
+Transfer, revocation, death/incapacity, tenancy change and ownership dispute workflows must be auditable and must not silently transfer historical private messages or payment records.
+3. Identity, authentication and account lifecycle
+3.1 Identity model
+Use a stable internal user_id as the canonical identity. Authentication providers prove control of credentials; they do not define organisation membership, customer ownership or application permissions.
+Concept
+Rule
+User
+One person-level platform identity, represented by an immutable internal UUID.
+Identity credential
+A provider-specific subject or credential, e.g. Google OIDC subject, email login, phone OTP identity. Store provider and provider_subject uniquely.
+Verified contacts
+Email and phone are independently verified attributes. Normalise email and E.164 phone values; retain verification timestamps and status.
+Organisation membership
+Explicit relation between user and organisation, with membership status, role assignments and optional scope restrictions.
+Installation access
+Explicit relation between user/customer and installation, with relationship type, granted permissions, validity and grantor.
+Session
+Server-verifiable session with expiry, revocation, device/session metadata and risk controls.
+
+
+3.2 Authentication methods
+Method
+Requirements
+Important controls
+Google SSO
+OpenID Connect Authorization Code flow with PKCE; validate issuer, audience, signature, nonce, state and redirect URI.
+Use provider subject as stable external identity. Do not use an email string alone as proof for automatic account linking.
+Email and password
+Password policy, secure password hashing using a modern adaptive hash, email verification and recovery flow.
+No plaintext or reversible passwords; rate-limit login and recovery; prevent account enumeration.
+Phone OTP
+E.164 phone normalisation, short-lived one-time codes and provider delivery adapter.
+OTP expiry, attempt limits, resend cooldown, abuse detection, SIM-swap risk controls for sensitive changes.
+MFA
+TOTP or passkey/WebAuthn where supported; recovery codes for privileged accounts.
+Mandatory for platform administrators; strongly recommended or mandatory for organisation owners/admins based on risk policy.
+Account linking
+Authenticated user proves control of the new credential before linking.
+Do not merge accounts solely because provider claims share an email. Conflicting identities enter a recovery/support workflow.
+
+
+3.3 Session and token rules
+Prefer secure, HttpOnly, SameSite cookies for first-party browser sessions; use short-lived access tokens and rotating refresh tokens where token-based clients are required.
+Set Secure and HttpOnly flags; choose SameSite policy deliberately for the selected OAuth and custom-domain flows.
+Rotate session identifiers after authentication, MFA completion, privilege elevation and sensitive account changes.
+Maintain server-side session/device records so lost devices, account compromise and staff offboarding can revoke access.
+Do not store long-lived bearer tokens in localStorage. PWA offline support must not weaken session protection.
+Require recent re-authentication for password changes, credential linking, payout/billing changes, organisation ownership transfer and other high-risk operations.
+Log authentication success/failure, MFA events, credential changes, session revocation and suspicious activity without logging secrets or OTP values.
+3.4 Account linking and recovery
+User signs in to the existing account using a currently verified method.
+User chooses Add Google / Add email / Add phone.
+System performs a fresh proof-of-control challenge for the new credential.
+System checks uniqueness and collision rules before creating the identity link.
+User receives a security notification on existing verified channels.
+If the credential is already linked to another user, block automatic merge and route to a verified account-recovery procedure.
+Account recovery must not allow an unverified phone or email to replace a verified credential without adequate proof and risk checks.
+3.5 Identity state model
+REGISTERED
+  -> CONTACT_VERIFICATION_PENDING
+  -> ACTIVE
+  -> REAUTHENTICATION_REQUIRED (risk / sensitive action)
+  -> LOCKED (security policy)
+  -> DEACTIVATION_PENDING
+  -> DEACTIVATED
+
+Separate attributes:
+  email_status: UNVERIFIED | VERIFIED | BOUNCED | REVOKED
+  phone_status: UNVERIFIED | VERIFIED | INVALID | REVOKED
+  mfa_status: DISABLED | ENROLMENT_PENDING | ENABLED | RECOVERY_REQUIRED
+
+Identity state does not imply organisation membership or installation access.
+
+
+4. Organisation membership, roles and authorisation
+4.1 Membership lifecycle
+INVITED -> ACCEPTED/PENDING_VERIFICATION -> ACTIVE
+        -> SUSPENDED -> ACTIVE (authorised reinstatement)
+        -> REVOKED
+
+Invitation:
+PENDING -> ACCEPTED | EXPIRED | REVOKED
+A revoked or expired invitation cannot be reused.
+
+
+4.2 Role model
+Role
+Default capability boundary
+Organisation Owner
+Manage organisation profile, plan, billing, members, roles and all tenant operations; transfer ownership under strong verification.
+Organisation Administrator
+Manage members and operational configuration, excluding ownership transfer and restricted billing actions unless explicitly granted.
+Service Manager
+Manage customer cases, escalations, work orders and service team operations.
+Technician
+View assigned installations and work orders; submit readings, notes and evidence; no broad customer export or billing access.
+Customer Support Agent
+Handle assigned customer conversations and cases; no electrical configuration changes or unrestricted telemetry controls.
+Analyst
+Read approved reports and aggregate metrics; no default access to secrets, raw credentials or unnecessary personal data.
+Individual Customer
+Access only installations and features granted to that customer account and enabled by its own entitlement.
+Platform Administrator
+Platform-level operations through separate privileged controls, MFA and audited support elevation.
+
+
+4.3 Authorisation decision
+Every protected operation must pass authentication, tenant-context resolution, membership/installation-access validation, role/permission evaluation, subscription entitlement evaluation where relevant, resource ownership validation and safety/business-policy checks. The frontend may hide unavailable functions but is never an enforcement boundary.
+ALLOW(request) only when:
+  authenticated_user is active
+  AND requested_context is resolved from trusted membership/domain mapping
+  AND resource belongs to the resolved organisation OR has an explicit user grant
+  AND user has the required action permission and resource scope
+  AND subscription entitlement is active where the feature is billable
+  AND policy/safety checks pass
+
+Never trust organisation_id, customer_id, installation_id, role, plan or entitlement
+from an untrusted client without resolving and validating it server-side.
+
+
+4.4 Separation of roles and entitlements
+Roles answer 'what may this user do?'. Entitlements answer 'what has this organisation or customer purchased or been granted?'. Both must be checked. A technician can have the role to view telemetry but still be blocked if the tenant plan does not include the relevant telemetry feature. A customer may have a paid subscription but still cannot access an installation without an explicit installation-access grant.
+5. Subscription, payment and usage architecture
+5.1 Separate subscription scopes
+Subscription scope
+Subscriber
+Controls
+Organisation
+Installer / energy organisation
+Tenant workspace features, staff seats, managed installations, service operations, organisation-level usage and enterprise features.
+Individual customer
+Individual person/customer account
+Customer dashboard, personal NORA usage, alerts, history and customer premium features.
+
+
+A user who is both an organisation member and a direct customer can hold both subscription relationships. Subscription records must include an explicit scope_type and scope_id. Do not attach a customer's direct subscription to the organisation or treat it as a staff seat.
+5.2 Organisation 14-day trial
+Trial duration is 14 calendar days from workspace provisioning timestamp (trial_started_at), not from the first website visit or initial unverified registration.
+Trial end is stored as an exact UTC timestamp; UI displays it in the organisation's configured time zone.
+Trial eligibility is evaluated server-side and protected against repeated trials through organisation identity, ownership, payment-risk and abuse checks.
+Trial plan, feature entitlements, usage quotas and excluded features are explicit configuration, not hard-coded in frontend logic.
+Send configurable reminders before expiry (recommended initial schedule: 7 days, 3 days and 1 day before expiry, plus at expiry).
+At expiry, move to PAYMENT_REQUIRED or an explicitly configured grace state. Do not silently convert to paid without clear consent and a valid payment mandate.
+Preserve tenant data after trial expiry. Restrict write/paid features according to policy and provide export, billing and reactivation paths.
+An organisation with a signed enterprise contract may bypass the self-service trial under an audited administrative workflow.
+5.3 Customer direct subscription
+Customer selects a customer plan and sees price, billing period, tax treatment, included usage, renewal terms and cancellation policy before checkout.
+Customer access to paid customer features remains pending until the payment provider's verified server-side event confirms the relevant payment or valid subscription state.
+Customer can manage billing, view invoices/receipts, change plan, cancel renewal and update payment method.
+A customer's installation access grant remains a separate relationship from subscription. Cancellation must not transfer or delete the installation.
+If a customer subscription lapses, restrict only the customer-paid features. Installer operational records and legally required support workflows remain governed by the organisation's own subscription and contractual duties.
+5.4 Payment architecture
+Implement a provider-neutral Payment Adapter interface. Initial provider selection and availability must be confirmed for each launch country and merchant entity. Paystack and Stripe may be evaluated for supported markets; the domain model must not depend on either provider's object model.
+PaymentProvider interface (logical contract)
+  createCheckout(scope, plan, customer, returnUrls, idempotencyKey)
+  verifyWebhook(rawBody, headers, signatureConfig)
+  fetchPayment(providerReference)
+  createOrUpdateRecurringAgreement(...)
+  cancelRecurringAgreement(...)
+  issueRefund(...)
+  mapProviderEventToCanonicalEvent(...)
+
+Canonical events:
+  payment.pending | payment.succeeded | payment.failed
+  subscription.activated | subscription.renewed | subscription.past_due
+  subscription.cancelled | subscription.expired
+  invoice.paid | invoice.payment_failed
+  refund.succeeded | chargeback.opened
+
+
+5.5 Payment correctness requirements
+A browser return URL is informational only; it must never activate a subscription.
+Verify webhook signatures using the raw request body and provider-specific signature rules.
+Persist each provider event with provider_event_id and enforce uniqueness for replay/idempotency.
+Use idempotency keys for checkout creation and financial writes; duplicate events must not double-charge, double-credit or duplicate entitlements.
+Maintain an append-only billing event/ledger trail and reconcile provider transactions against internal records.
+Handle delayed, duplicated, out-of-order and missing webhooks through event processing, reconciliation jobs and provider fetch APIs.
+Refunds, chargebacks and disputes must update payment state and may trigger entitlement review under a defined policy.
+Never store raw card details or provider secrets in the application database or PWA.
+5.6 Subscription lifecycle
+TRIALING -> ACTIVE                 (verified first payment / contract activation)
+TRIALING -> TRIAL_EXPIRED           (14-day trial ends without conversion)
+TRIAL_EXPIRED -> ACTIVE             (verified payment / approved contract)
+ACTIVE -> PAST_DUE                  (renewal payment failure)
+PAST_DUE -> ACTIVE                  (successful recovery)
+PAST_DUE -> GRACE                   (configured recovery period)
+GRACE -> ACTIVE                     (successful recovery)
+GRACE -> SUSPENDED                  (grace expires)
+ACTIVE -> CANCEL_AT_PERIOD_END      (customer/owner cancels renewal)
+CANCEL_AT_PERIOD_END -> CANCELLED   (paid-through period ends)
+ACTIVE/PAST_DUE -> SUSPENDED        (fraud, chargeback or policy action)
+SUSPENDED -> ACTIVE                 (authorised reinstatement)
+Any eligible terminal state -> EXPIRED (retention and closure policy)
+
+Cancellation, suspension and expiry do not mean immediate data deletion.
+
+
+5.7 Entitlement evaluation
+Entitlements are materialised or computed from the active plan, add-ons, contract overrides, usage limits and subscription state. The entitlement service returns a canonical decision: enabled/disabled, limit, current usage, reset period and reason. Cache results briefly but invalidate on billing events and administrative changes.
+Example entitlement response
+{
+  "scope": {"type": "organisation", "id": "org_uuid"},
+  "feature": "advanced_telemetry",
+  "enabled": true,
+  "limit": {"metric": "active_installations", "value": 250},
+  "usage": {"current": 83, "period": "billing_cycle"},
+  "source": "plan",
+  "effective_at": "2026-11-20T09:00:00Z"
+}
+
+
+6. Tenant provisioning and lifecycle
+6.1 Provisioning workflow
+USER_VERIFIED
+  -> ORGANISATION_DRAFT_CREATED
+  -> OWNER_MEMBERSHIP_CREATED
+  -> TRIAL_ENTITLEMENTS_ASSIGNED
+  -> TENANT_DEFAULTS_PROVISIONED
+  -> BRAND_PROFILE_CREATED
+  -> NOTIFICATION_DEFAULTS_CREATED
+  -> AUDIT_BASELINE_CREATED
+  -> WORKSPACE_READY
+  -> ONBOARDING_IN_PROGRESS
+  -> OPERATIONAL
+
+Provisioning failures:
+  -> PROVISIONING_RETRY_PENDING
+  -> PROVISIONING_FAILED (visible support state; no partial false success)
+  -> REPAIRING
+  -> WORKSPACE_READY
+
+
+6.2 Idempotent provisioning
+Provisioning must be a durable server-side workflow, not a sequence of browser-only requests.
+Assign a provisioning_job_id and idempotency key. Every step records status, attempts, timestamps and error classification.
+Each step must be safe to retry without creating duplicate roles, memberships, default settings, queues or subscription records.
+Use a transactional outbox or equivalent reliable event pattern to coordinate database commits and asynchronous provisioning events.
+A workspace is not marked READY until mandatory resources and access policies are verified.
+Partial failures must be visible to platform operations and recoverable; never report success while core provisioning is incomplete.
+6.3 Tenant lifecycle
+PENDING -> PROVISIONING -> ACTIVE
+ACTIVE -> BILLING_RESTRICTED -> SUSPENDED
+ACTIVE -> ADMIN_SUSPENDED (security/legal/policy)
+SUSPENDED -> REACTIVATION_PENDING -> ACTIVE
+ACTIVE/SUSPENDED -> CLOSURE_REQUESTED
+CLOSURE_REQUESTED -> EXPORT_PENDING -> DELETION_SCHEDULED -> CLOSED
+
+The lifecycle is separate from the subscription lifecycle.
+A tenant may be active while a payment is past due during grace, or suspended
+for a security reason even if its subscription is paid.
+
+
+6.4 Tenant isolation requirements
+All tenant-owned operational rows carry organisation_id and are protected by database Row-Level Security (RLS) or an equivalent proven server-side control.
+Tenant context is derived from authenticated membership and validated domain mapping; never accept arbitrary tenant identifiers as authority.
+Background jobs, webhooks, AI agent tools, exports and file access must carry and validate tenant context.
+Shared equipment knowledge is platform-scoped and governed separately. Tenant-contributed material is not globally searchable until rights and quality review approve publication.
+Customer account data is user-scoped; installation data access additionally requires an active installation-access grant.
+Platform support access to tenant data requires purpose-bound elevation, time limits, approval where required and immutable audit records.
+Cross-tenant aggregate analytics must be de-identified and subject to cohort and privacy controls.
+7. PWA delivery, installation and branding
+7.1 One application, multiple branded experiences
+Deliver one centrally maintained PWA codebase. The central platform origin serves the standard Solar Intelligence Hub experience. Eligible enterprise tenants may use a custom domain or tenant-branded subdomain with tenant logo, display name, theme, icon set and approved manifest metadata. The custom domain resolves to the same application deployment and backend APIs; it does not create a separate security boundary or independent code fork.
+Experience
+Illustrative origin
+Branding / deployment
+Central PWA
+app.solarintelligencehub.example
+Platform name, platform icon and central manifest; available to individual customers and organisation users.
+Tenant-branded PWA
+portal.customer-domain.example
+Tenant-approved name, logo, colours, icons and manifest; available to eligible plans/contracts after domain verification.
+Tenant subdomain option
+company.solarintelligencehub.example
+Tenant branding without customer-managed DNS; useful for lower-friction branded rollout.
+
+
+The example domains above are illustrative placeholders, not verified or registered domains.
+7.2 PWA installability requirements
+Serve all application pages and assets over HTTPS.
+Provide a valid Web App Manifest with name, short_name, start_url, scope, display, theme_color, background_color and suitable icon sizes including maskable icons.
+Register a service worker with a versioned asset cache and an explicit update lifecycle.
+Provide install guidance based on browser and operating system capability. Use the browser's native install prompt where available; provide platform-specific instructions where it is not.
+Do not claim that a website can force installation or silently download/install itself. Installation requires a user action and browser/OS support.
+Support responsive layouts and standalone display mode; provide accessible install and update prompts.
+Do not cache authenticated API responses, personal data, billing data or sensitive installation records in the generic application-shell cache.
+Provide safe logout and account/device revocation behaviour; clear user-specific cached data on logout or when access is revoked where feasible.
+7.3 Platform-specific installation UX
+Platform
+Install experience
+Implementation behaviour
+Android / Chromium browsers
+Offer native install prompt when installability criteria are met; otherwise show browser menu guidance.
+Capture beforeinstallprompt where supported; show a user-initiated Install action; record install outcome only when browser reports it.
+iOS / iPadOS Safari
+Explain Share → Add to Home Screen; do not promise a native prompt identical to Android.
+Detect supported environment cautiously; show concise illustrated instructions; allow dismissal.
+Desktop Chromium browsers
+Offer browser install action where supported.
+Use native install capability; preserve normal browser access if not installed.
+Other browsers
+Continue as responsive web application.
+Provide fallback guidance and do not block access solely because installation is unsupported.
+
+
+7.4 Service worker and update strategy
+Use content-hashed static assets and a versioned cache namespace.
+Pre-cache only the minimum app shell and non-sensitive public assets.
+Use network-first or no-store policies for authenticated and user-specific data; do not use cache-first for permissions, billing state or sensitive records.
+On a new release, detect the waiting service worker and present a clear update action. Avoid silently replacing an active workflow during data entry.
+Use backward-compatible API versioning and controlled database migrations so an older open PWA does not corrupt data during rollout.
+Support forced minimum-version enforcement only for security-critical changes, with a safe sign-in/update route.
+7.5 Offline mode and data synchronisation
+Capability
+Offline policy
+Application shell and help
+May be cached.
+Previously viewed non-sensitive reference content
+May be cached if tenant/customer policy permits and data has an expiry.
+Installation details and customer records
+Default no persistent offline cache unless explicitly approved; if enabled, encrypt, minimise, expire and clear on logout/revocation.
+Draft case / form
+May be saved locally in a protected draft queue; show unsynchronised status and retry safely.
+Photo / document upload
+Queue only with explicit user consent; upload when online; scan and validate server-side.
+AI diagnosis and current telemetry
+Require a live connection unless an explicitly designed local capability is available.
+Payments, subscription changes and access grants
+Online only; server-authoritative.
+Remote inverter commands / safety actions
+Online only and subject to dedicated authorisation and safety controls; never queue blind commands offline.
+
+
+7.6 Push notifications and device registration
+A push subscription is tied to a user, browser/device and application origin. The central PWA and a tenant custom-domain PWA may require distinct push subscriptions.
+Store endpoint and cryptographic subscription material encrypted or otherwise protected; never expose it to other users or tenants.
+Allow users to view and revoke registered devices and notification endpoints.
+Push payloads should be minimal and avoid sensitive customer, installation, payment or diagnostic details; direct the user to authenticate to view details.
+Support notification preferences, consent, unsubscribe and endpoint-expired handling.
+Push availability varies by browser and operating system; email/SMS/WhatsApp channels remain alternative notification routes.
+8. Database schema specification
+The following is the logical relational model. UUID primary keys, UTC timestamps, foreign keys, unique constraints, indexes, soft-delete/retention rules and tenant RLS policies are required. Exact physical partitioning and database-specific syntax are to be finalised during implementation design.
+8.1 Identity and credential tables
+Table
+Key fields
+Constraints / notes
+users
+id UUID PK; display_name; status; country_code; locale; timezone; created_at; updated_at; deactivated_at
+Canonical person identity. Status is not a substitute for membership or subscription.
+user_identities
+id; user_id FK; provider; provider_subject; email_normalized; phone_e164; credential_status; verified_at; created_at
+Unique(provider, provider_subject); unique active normalized email/phone where policy requires; no credential secrets in plaintext.
+user_contacts
+id; user_id FK; contact_type; contact_value_normalized; is_primary; verification_status; verified_at
+Separate email and phone verification; enforce uniqueness and ownership rules.
+user_sessions
+id; user_id FK; session_hash; device_id; created_at; last_seen_at; expires_at; revoked_at; risk_metadata
+Store session/token hashes, not raw long-lived bearer tokens.
+user_mfa_methods
+id; user_id FK; method; secret_reference; status; enrolled_at; last_used_at
+MFA secret protected with managed encryption; recovery material hashed.
+user_consents
+id; user_id FK; consent_type; policy_version; accepted_at; source; locale; withdrawn_at
+Keep legal acceptance and optional marketing consent distinct.
+user_devices
+id; user_id FK; device_label; platform; browser; last_seen_at; trusted_at; revoked_at
+Device inventory for security and session revocation.
+
+
+8.2 Organisation and authorisation tables
+Table
+Key fields
+Constraints / notes
+organisations
+id; legal_name; display_name; country_code; timezone; currency; status; created_by_user_id; provisioned_at; closed_at
+Tenant root. Immutable UUID; business identity fields subject to audit.
+organisation_profiles
+organisation_id PK/FK; business_type; address; website; support_email; support_phone; service_regions
+Sensitive business profile scoped to tenant.
+organisation_memberships
+id; organisation_id; user_id; status; joined_at; invited_by; suspended_at; revoked_at
+Unique active membership per organisation/user; tenant scoped.
+roles
+id; scope_type; organisation_id nullable; role_key; display_name; is_system_role
+Platform roles and tenant-defined roles separated.
+permissions
+id; permission_key; resource_type; action; description
+Stable permission vocabulary; code-reviewed changes.
+role_permissions
+role_id; permission_id
+Unique pair; prevent tenant role from gaining platform permissions.
+membership_role_assignments
+id; membership_id; role_id; scope_type; scope_id; assigned_by; assigned_at; expires_at
+Supports scoped roles; enforce no cross-tenant role reference.
+organisation_invitations
+id; organisation_id; email_or_phone_hash; role_template; token_hash; status; expires_at; invited_by; accepted_by
+Single-use token; hash token at rest; bounded expiry and resend controls.
+installation_access_grants
+id; installation_id; user_id; relationship_type; permission_set; status; granted_by; starts_at; ends_at; revoked_at
+Separate from organisation membership and customer subscription.
+
+
+8.3 Subscription, billing and entitlement tables
+Table
+Key fields
+Constraints / notes
+plans
+id; scope_type; plan_key; name; billing_period; currency; price_minor; active; version
+Separate organisation and customer plans; prices stored in minor currency units.
+plan_features
+id; plan_id; feature_key; limit_value; limit_unit; configuration_json
+Versioned feature catalogue; no frontend hard-coded entitlements.
+subscriptions
+id; scope_type; scope_id; plan_id; status; trial_started_at; trial_ends_at; current_period_start; current_period_end; cancel_at_period_end; provider
+scope_type is ORGANISATION or CUSTOMER; enforce valid scope FK via domain constraint/trigger or separate typed tables.
+subscription_items
+id; subscription_id; item_type; feature_key; quantity; unit_price_minor; metadata
+Add-ons, seats or metered items.
+entitlement_overrides
+id; scope_type; scope_id; feature_key; enabled; limit_value; starts_at; ends_at; reason; approved_by
+Audited temporary or contract overrides.
+payment_customers
+id; scope_type; scope_id; provider; provider_customer_ref; created_at
+Unique(provider, provider_customer_ref); no card PAN/CVV.
+payment_transactions
+id; subscription_id; provider; provider_reference; amount_minor; currency; status; idempotency_key; occurred_at
+Unique provider reference and idempotency key within provider scope.
+billing_events
+id; provider; provider_event_id; event_type; signature_verified; received_at; processed_at; processing_status; payload_redacted
+Unique(provider, provider_event_id); retain minimal/redacted payload.
+invoices
+id; subscription_id; invoice_number; amount_due_minor; amount_paid_minor; currency; status; due_at; paid_at; provider_invoice_ref
+Immutable financial document metadata and audit trail.
+usage_records
+id; scope_type; scope_id; feature_key; quantity; unit; period_start; period_end; source_event_id
+Append-only usage ledger; idempotent source_event_id.
+
+
+8.4 Tenant operations, PWA and governance tables
+Table
+Key fields
+Constraints / notes
+tenant_brand_profiles
+id; organisation_id; brand_name; logo_object_key; icon_object_keys; theme_json; manifest_config; status
+Validate assets, allowed colours and manifest values; no executable uploads.
+tenant_domains
+id; organisation_id; hostname; verification_status; verification_token_hash; tls_status; primary_domain; created_at
+Unique hostname; domain proof required before activation; prevent domain takeover.
+pwa_install_events
+id; user_id; origin; device_id; browser; platform; event_type; occurred_at
+Telemetry only; browser install detection is not guaranteed on all platforms.
+push_subscriptions
+id; user_id; origin; device_id; endpoint_encrypted; key_material_encrypted; status; created_at; revoked_at
+Unique active endpoint; protect endpoint secrets; scoped to origin.
+provisioning_jobs
+id; organisation_id; idempotency_key; status; current_step; attempt_count; last_error_code; created_at; completed_at
+Unique idempotency key; durable retries and operational visibility.
+provisioning_steps
+id; job_id; step_key; status; attempts; started_at; completed_at; error_code; output_reference
+One logical record per step/job; no secrets in outputs.
+audit_events
+id; actor_user_id; actor_type; organisation_id nullable; action; resource_type; resource_id; outcome; occurred_at; correlation_id; metadata_redacted
+Append-only, tamper-resistant access and administrative audit trail.
+webhook_endpoints
+id; provider; purpose; secret_reference; status; last_success_at
+Secret references only; secrets stored in managed secret store.
+outbox_events
+id; aggregate_type; aggregate_id; event_type; payload; created_at; published_at; attempts
+Transactional outbox for reliable asynchronous work.
+
+
+8.5 Solar domain entities remain governed by the baseline PRD
+The existing solar domain schema remains authoritative for customers, installations, equipment, Digital Twins, telemetry, cases, documents, work orders and the shared Equipment Knowledge Repository. Extend those entities with explicit ownership and authorisation relations rather than duplicating customer identity. Where a customer belongs to an installation, use installation_access_grants or a similarly explicit relation; do not rely on matching names, phone numbers or email strings.
+9. API contracts
+Expose versioned HTTPS APIs (illustrative prefix /api/v1). All request/response bodies require schema validation. Use consistent errors, correlation IDs, pagination, rate limits, idempotency on writes and server-side authorisation. The following are logical contracts, not a commitment to a specific framework.
+9.1 API conventions
+Headers (where applicable)
+  Authorization: authenticated session/token
+  X-Request-ID: client-generated correlation ID (optional)
+  Idempotency-Key: unique key for retriable writes
+  X-CSRF-Token: required for cookie-authenticated state-changing requests
+
+Success envelope (illustrative)
+  { "data": {...}, "meta": {"request_id": "..."} }
+
+Error envelope (illustrative)
+  {
+    "error": {
+      "code": "SUBSCRIPTION_PAYMENT_REQUIRED",
+      "message": "A subscription is required for this feature.",
+      "details": {},
+      "request_id": "..."
+    }
+  }
+
+Do not accept client-supplied role, entitlement or trusted tenant context.
+
+
+9.2 Identity and authentication endpoints
+Method / route
+Purpose
+Key behaviour
+POST /auth/register
+Create account using email or phone.
+Creates pending identity; sends verification; idempotent where practical; never returns password/OTP.
+GET /auth/oidc/google/start
+Start Google OIDC.
+Creates state/nonce/PKCE transaction; validates redirect allowlist.
+GET /auth/oidc/google/callback
+Complete Google sign-in.
+Validates issuer, signature, audience, nonce, state and PKCE; resolves or creates user identity.
+POST /auth/email/verify
+Verify email token.
+Single-use, expiring token; updates email verification only.
+POST /auth/phone/otp/request
+Request phone OTP.
+Rate limits by account, destination, IP and device; anti-enumeration response.
+POST /auth/phone/otp/verify
+Verify phone OTP.
+Short-lived code, attempt limit, replay protection; updates phone verification only.
+POST /auth/identities/link
+Link a new sign-in method.
+Requires authenticated session, fresh proof and uniqueness checks.
+POST /auth/password/forgot
+Start password recovery.
+Uniform response whether account exists; sends one-time recovery link.
+POST /auth/password/reset
+Complete password recovery.
+Validates one-time token; revokes other sessions according to policy.
+POST /auth/logout
+Revoke current session.
+Server-side revocation and local session cleanup.
+GET /auth/me
+Return current identity and active context summary.
+Returns verified contacts, memberships summary and session-safe profile; no secrets.
+
+
+9.3 Organisation and tenant endpoints
+Method / route
+Purpose
+Key behaviour
+POST /organisations
+Create organisation.
+Authenticated verified user; creates organisation draft, owner membership and provisioning job.
+GET /organisations
+List current user's memberships.
+Only organisations where user has active membership.
+GET /organisations/{orgId}
+Read organisation profile.
+Requires membership and profile permission.
+PATCH /organisations/{orgId}
+Update profile/settings.
+Field-level permission; audit material changes.
+POST /organisations/{orgId}/invitations
+Invite member.
+Owner/admin permission; hashed token; role constrained to assignable roles.
+POST /invitations/{token}/accept
+Accept invitation.
+Validates token, identity binding, expiry, status and role.
+GET /organisations/{orgId}/provisioning
+Read provisioning status.
+Owner/admin or platform support with approved elevation.
+POST /organisations/{orgId}/domains
+Add custom domain.
+Enterprise entitlement; create DNS challenge; pending until verified.
+POST /organisations/{orgId}/domains/{domainId}/verify
+Verify domain.
+Server checks proof; only then allow tenant host routing.
+POST /installations/{installationId}/access-grants
+Grant customer installation access.
+Requires installer permission and customer verification/claim workflow.
+DELETE /installations/{installationId}/access-grants/{grantId}
+Revoke access.
+Revokes access and triggers cache/session invalidation as appropriate.
+
+
+9.4 Plans, subscription and payment endpoints
+Method / route
+Purpose
+Key behaviour
+GET /plans?scope=organisation
+List organisation plans.
+Returns active public plan catalogue and trial eligibility summary.
+GET /plans?scope=customer
+List customer plans.
+Returns customer-specific price and included features.
+POST /subscriptions/checkout
+Create checkout.
+Scope and scope_id authorised; server calculates price; idempotency key required.
+GET /subscriptions/{id}
+Read subscription.
+Only subscriber owner or authorised billing role.
+POST /subscriptions/{id}/cancel
+Cancel renewal.
+Explicit confirmation; effective date disclosed; provider cancellation synchronised.
+POST /subscriptions/{id}/change-plan
+Upgrade/downgrade.
+Proration policy disclosed and calculated server-side.
+GET /subscriptions/{id}/invoices
+List invoices.
+Subscriber-scoped; paginated.
+GET /entitlements/current
+Resolve current feature rights.
+Context selected server-side; returns feature, limit, usage and reason.
+POST /webhooks/payments/{provider}
+Receive payment events.
+Raw-body signature verification, replay/idempotency protection, asynchronous processing.
+GET /usage/current
+Read usage.
+Scope and feature filtered; no other tenant data.
+
+
+9.5 PWA, branding and device endpoints
+Method / route
+Purpose
+Key behaviour
+GET /pwa/config
+Return branding and install config for current origin.
+Resolve from verified host mapping; cache public config only.
+GET /pwa/manifest.webmanifest
+Serve origin-specific manifest.
+Validated name/icons/start_url/scope; correct content type and cache policy.
+POST /devices/register
+Register authenticated device.
+User-bound, rate-limited; device metadata minimised.
+POST /push-subscriptions
+Register push endpoint.
+Authenticated user and origin binding; encrypt endpoint/key material.
+DELETE /push-subscriptions/{id}
+Revoke push endpoint.
+Only owner or authorised security action.
+GET /devices
+List user's devices/sessions.
+User can inspect active devices and revoke sessions.
+POST /devices/{id}/revoke
+Revoke a device/session.
+Revokes sessions and push subscriptions as appropriate.
+
+
+10. API examples and canonical payloads
+10.1 Create an organisation
+POST /api/v1/organisations
+Idempotency-Key: 7b4... (example only)
+
+{
+  "legal_name": "Example Solar Services Ltd",
+  "display_name": "Example Solar",
+  "country_code": "NG",
+  "timezone": "Africa/Lagos",
+  "currency": "NGN",
+  "business_type": "solar_installer"
+}
+
+Response: 202 Accepted
+{
+  "data": {
+    "organisation_id": "uuid",
+    "status": "PROVISIONING",
+    "provisioning_job_id": "uuid",
+    "trial": {
+      "status": "PENDING_START",
+      "duration_days": 14
+    }
+  }
+}
+
+
+10.2 Start customer checkout
+POST /api/v1/subscriptions/checkout
+Idempotency-Key: 1f2... (example only)
+
+{
+  "scope": {"type": "CUSTOMER", "id": "customer_user_uuid"},
+  "plan_id": "customer_plan_uuid",
+  "billing_period": "MONTHLY",
+  "success_url": "https://app.example/checkout/return",
+  "cancel_url": "https://app.example/checkout/cancel"
+}
+
+Server derives subscriber, validates scope ownership, resolves current price,
+creates provider checkout and returns a hosted checkout URL/reference.
+A success_url visit alone MUST NOT activate entitlements.
+
+
+10.3 Payment webhook canonical event
+{
+  "provider": "configured_provider",
+  "provider_event_id": "provider-event-reference",
+  "event_type": "payment.succeeded",
+  "scope": {"type": "ORGANISATION", "id": "organisation_uuid"},
+  "provider_payment_reference": "payment-reference",
+  "amount_minor": 1250000,
+  "currency": "NGN",
+  "occurred_at": "2026-11-20T09:00:00Z"
+}
+
+This is the internal canonical event after raw webhook signature verification.
+The provider's raw payload is retained only as required, protected and redacted.
+
+
+10.4 Resolve entitlements
+GET /api/v1/entitlements/current?feature=customer_nora
+
+{
+  "data": {
+    "scope": {"type": "CUSTOMER", "id": "customer_uuid"},
+    "feature": "customer_nora",
+    "enabled": true,
+    "limit": {"metric": "messages_per_billing_period", "value": 100},
+    "usage": {"current": 12, "period": "2026-11"},
+    "reason": "active_subscription"
+  }
+}
+
+
+11. Security, privacy and abuse requirements
+11.1 Security baseline
+Use a maintained identity provider or a rigorously implemented OIDC/OAuth service; do not build cryptographic authentication primitives from scratch.
+Enforce TLS, secure cookies, CSRF protection for cookie-authenticated writes, strict CORS allowlists and content security policy.
+Hash passwords using Argon2id or an equivalently approved adaptive password hash; encrypt sensitive provider tokens and push endpoint material with managed keys.
+Keep provider secrets, webhook signing secrets, OAuth client secrets and encryption keys in a managed secrets service; never in frontend bundles, source code or PWA caches.
+Use database RLS or equivalent server-enforced row isolation and test with non-owner application roles, not only privileged database connections.
+Apply least privilege to API, worker, webhook, document-ingestion and support identities.
+Rate-limit registration, login, OTP, password recovery, invitation, checkout and webhook processing.
+Protect against IDOR, CSRF, XSS, SSRF, SQL injection, open redirects, replay attacks, credential stuffing and malicious file uploads.
+Use immutable or tamper-evident audit records for authentication, membership, role, billing, access-grant, domain and support-elevation events.
+Perform dependency scanning, secret scanning, SAST/DAST and periodic penetration tests before production launch.
+11.2 Tenant and customer data boundaries
+Organisation data is isolated by organisation_id; customer-private data is isolated by user/customer grants and installation access.
+Organisation subscription does not grant unrestricted access to every individual customer's private account content.
+Customer subscription does not grant access to all installations held by an installer; installation access must be separately granted.
+Agent prompts and tool calls must be tenant- and user-scoped. The agent must not retrieve another tenant's documents, cases or telemetry.
+Shared equipment knowledge is the only intentionally cross-tenant knowledge domain, and only approved/licensed records may be globally published.
+Exports, backups, search indexes, vector stores, logs and analytics must preserve the same boundaries as the primary database.
+11.3 Account abuse and fraud controls
+Detect repeated trial creation, disposable email patterns, phone OTP abuse, invitation harvesting and payment fraud without using a single weak signal as the sole basis for denial.
+Use CAPTCHA or risk-based challenges where appropriate, with accessibility alternatives.
+Require step-up authentication for owner transfer, domain activation, billing changes, payment method changes and bulk exports.
+Notify users of new sign-in methods, new devices, password resets, role changes and suspicious activity.
+Provide account recovery and dispute handling that is auditable and resistant to social engineering.
+11.4 Privacy, retention and deletion
+Collect only information necessary for account, subscription, safety, service and legal purposes.
+Provide access, correction, export and deletion workflows appropriate to applicable data-protection law and contractual commitments.
+Define retention separately for account data, installation data, telemetry, diagnostic evidence, billing records, security logs and backups.
+Preserve records required for financial, safety, warranty or legal obligations while deleting or anonymising data no longer required.
+Do not use customer conversation or telemetry for model training or cross-tenant learning without a lawful basis, clear disclosure and required permission.
+12. Operational observability and support
+Every registration, provisioning, billing and PWA configuration workflow must carry a correlation ID across API, database, worker and provider events.
+Provide operational dashboards for failed verification, OTP delivery, stuck provisioning, trial expiry, webhook failures, payment reconciliation, domain verification and push delivery.
+Alert on repeated provisioning failures, signature verification failures, webhook backlog, entitlement inconsistency, tenant-isolation test failures and unusual authentication activity.
+Support staff must use a purpose-specific support console with scoped, time-bound access and audited elevation; no shared administrator accounts.
+Create runbooks for provider outage, OAuth configuration failure, OTP outage, payment webhook delay, domain takeover response, PWA bad release and account compromise.
+Back up database and object storage; test restore and tenant-specific export/restore procedures.
+13. Acceptance criteria and test plan
+The following tests are release gates. Each must be automated where practical and executed in staging using representative customer, installer, multi-tenant, billing and device fixtures.
+13.1 Identity and authentication acceptance tests
+ID
+Scenario
+Pass condition
+ID-001
+Google OIDC success
+Valid issuer/audience/signature/state/nonce/PKCE authenticates the correct user.
+ID-002
+OIDC tampering
+Invalid state, nonce, signature, issuer, audience or redirect URI is rejected.
+ID-003
+Email verification
+Unverified email remains unverified until valid single-use token is redeemed.
+ID-004
+Phone verification
+Valid OTP verifies phone only; expired, replayed or over-attempt OTP is rejected.
+ID-005
+Identity linking
+New credential is linked only after fresh proof of control; collision never auto-merges users.
+ID-006
+Account enumeration
+Forgot-password and OTP request responses do not reveal whether an account exists.
+ID-007
+Session revocation
+Revoked session/device cannot access protected APIs after revocation propagation.
+ID-008
+MFA enforcement
+Platform administrator cannot complete privileged login without required MFA.
+ID-009
+Credential notification
+New identity link, password reset and suspicious device events trigger configured security notification.
+
+
+13.2 Organisation and tenant acceptance tests
+ID
+Scenario
+Pass condition
+TEN-001
+Organisation creation
+Verified user creates one organisation and becomes its initial owner.
+TEN-002
+Provisioning idempotency
+Retrying the same idempotency key creates no duplicate tenant defaults or memberships.
+TEN-003
+Provisioning partial failure
+Failure is visible and recoverable; workspace is not falsely marked READY.
+TEN-004
+Invitation expiry
+Expired, revoked or reused invitation cannot create membership.
+TEN-005
+Role boundary
+Technician cannot access billing, owner transfer or unassigned installations.
+TEN-006
+Cross-tenant IDOR
+User from Tenant A cannot read/update Tenant B resources by changing UUIDs.
+TEN-007
+Customer isolation
+Customer A cannot view Customer B installation, documents, telemetry or cases.
+TEN-008
+Multiple organisations
+Same user can switch only among active memberships; context changes do not leak cached data.
+TEN-009
+Installation grant revocation
+Revoked customer grant blocks subsequent access and invalidates applicable caches/sessions.
+TEN-010
+Support elevation
+Support access requires purpose, scope, expiry and audit event.
+
+
+13.3 Subscription and payment acceptance tests
+ID
+Scenario
+Pass condition
+BILL-001
+14-day trial start
+Trial starts at successful workspace provisioning and ends exactly 14 calendar days later.
+BILL-002
+Trial expiry
+No automatic paid conversion without consent; trial entitlements are removed/restricted according to policy.
+BILL-003
+Organisation/customer separation
+Organisation payment does not activate customer subscription and vice versa.
+BILL-004
+Checkout return spoofing
+Visiting success URL without verified provider event does not activate subscription.
+BILL-005
+Webhook signature
+Invalid signature is rejected and cannot change payment or entitlement state.
+BILL-006
+Webhook replay
+Duplicate provider event is processed once and creates no duplicate ledger entry.
+BILL-007
+Out-of-order events
+Out-of-order provider events reconcile to correct canonical state without entitlement regression.
+BILL-008
+Payment recovery
+Past-due subscription returns to active only after verified recovery.
+BILL-009
+Cancellation
+Cancel-at-period-end preserves paid access through the period end and then applies configured restrictions.
+BILL-010
+Entitlement enforcement
+Feature API denies access when scope lacks entitlement, even if UI displays the feature.
+BILL-011
+Usage metering
+Duplicate usage event does not double-count; limits are enforced server-side.
+BILL-012
+Refund/chargeback
+Financial event updates ledger and applies documented entitlement policy.
+
+
+13.4 PWA and domain acceptance tests
+ID
+Scenario
+Pass condition
+PWA-001
+Central PWA installability
+Manifest, HTTPS, icons and service worker satisfy supported browser install criteria.
+PWA-002
+iOS fallback
+iOS user receives accurate Add to Home Screen guidance without false native-prompt claims.
+PWA-003
+Tenant branding
+Verified tenant origin resolves correct logo, theme and manifest; unknown host receives safe fallback.
+PWA-004
+Domain verification
+Unverified or removed custom domain cannot serve tenant private context.
+PWA-005
+Manifest isolation
+Tenant manifest values cannot alter another tenant's origin, scope or start URL.
+PWA-006
+Cache privacy
+Authenticated API and sensitive customer data are not persisted in shared app-shell caches.
+PWA-007
+Logout cleanup
+Logout removes user-specific local state and revokes session server-side.
+PWA-008
+Service worker update
+New release prompts safely; active data entry is not silently discarded.
+PWA-009
+Offline draft
+Draft complaint queues safely and synchronises once with idempotent server processing.
+PWA-010
+Push revocation
+Revoked device/push endpoint receives no subsequent private notifications.
+PWA-011
+Cross-origin push
+Central and tenant-branded origins are independently registered and cannot overwrite one another's endpoint records.
+PWA-012
+No forced install
+Unsupported browser remains usable as web app; installation is never represented as mandatory.
+
+
+13.5 Security and operational acceptance tests
+ID
+Scenario
+Pass condition
+SEC-001
+RLS bypass attempt
+Application role cannot bypass tenant policies through ordinary API or background job path.
+SEC-002
+Prompt/tool isolation
+NORA cannot retrieve another tenant's documents or customer data through direct or indirect tool invocation.
+SEC-003
+Secret scanning
+No OAuth, payment, OTP, encryption or webhook secret appears in source, frontend bundle, logs or exported config.
+SEC-004
+Rate limits
+Login, OTP, invitations, recovery and checkout enforce configured limits and safe error responses.
+SEC-005
+Webhook replay/signature
+Tampered and replayed webhook requests cannot mutate billing state.
+SEC-006
+File upload abuse
+Malicious or unsupported uploaded assets are rejected/quarantined and never served as executable content.
+SEC-007
+Audit completeness
+Role, membership, billing, domain, grant and support-elevation changes produce actor/time/resource audit records.
+SEC-008
+Restore test
+Backup restore procedure recovers database and objects with documented recovery objectives.
+
+
+14. Non-functional requirements and launch gates
+Area
+Requirement / initial target
+Availability
+Set production SLO after hosting/provider selection; identity, billing and tenant resolution are critical-path services.
+Performance
+Target p95 under 500 ms for ordinary authenticated API reads excluding external provider calls; establish baselines under realistic load.
+Scalability
+Scale workers independently for OTP delivery, document processing, payment webhooks, telemetry and notifications when measurements justify it.
+Reliability
+Durable queues/outbox, idempotent workers, retry with backoff, dead-letter handling and replay tooling.
+Security
+No unresolved critical/high findings at production launch; cross-tenant isolation tests are mandatory release gates.
+Accessibility
+WCAG 2.2 AA target for registration, checkout, install guidance and core workspace flows.
+Internationalisation
+Store timestamps in UTC; configure locale, time zone, country, currency and number/date formats per user/tenant.
+Mobile usability
+Responsive layouts for low-cost Android devices and intermittent networks; minimise initial payload.
+Observability
+Structured logs, metrics, traces, correlation IDs and actionable alerts without sensitive payload leakage.
+Recovery
+Document and test RPO/RTO; backup restore and payment reconciliation runbooks before general availability.
+
+
+15. Delivery plan and definition of done
+Work package
+Deliverables
+Exit gate
+WP1 Identity foundation
+OIDC, email/password, phone OTP, verification, linking, MFA, session/device management.
+ID test suite passes; security review complete.
+WP2 Tenant and access model
+Organisation creation, membership, invitations, roles, installation grants, RLS/authorisation.
+TEN tests pass including cross-tenant attack tests.
+WP3 Billing and entitlement
+Plans, 14-day organisation trial, customer direct subscription, provider adapter, webhooks, usage ledger.
+BILL tests pass; payment reconciliation demonstrated in sandbox.
+WP4 Provisioning and onboarding
+Durable provisioning workflow, resumable wizard, tenant defaults, audit and support visibility.
+Retry/partial-failure tests pass; no duplicate resources.
+WP5 PWA and branding
+Central PWA, tenant-branded origin, manifests, service worker, install UX, offline policy, push and device controls.
+PWA tests pass on supported Android, iOS and desktop browser matrix.
+WP6 Customer and installer experience
+Customer claim, installation access, role-specific workspace, direct customer checkout and NORA entry points.
+End-to-end journey tests pass for customer and organisation roles.
+WP7 Production readiness
+Threat model, penetration test, privacy/retention policy, observability, runbooks, backup restore and support operations.
+No open critical/high findings; operational sign-off.
+
+
+16. Decisions still requiring product-owner approval
+The following are intentionally not invented in this specification. They must be confirmed before production billing and launch:
+Actual plan names, prices, currencies, taxes, billing periods, seat limits, installation limits and AI/telemetry quotas.
+Whether individual customers have a free read-only tier, a free trial or must subscribe before accessing any customer portal features. The approved direction is direct customer billing; the exact free-access policy remains open.
+Whether an organisation trial requires a payment method at signup and which features/quotas are available during the 14 days.
+Grace-period duration, suspension behaviour, data-retention period after expiry and cancellation/refund rules.
+Launch countries, legal merchant entities, payment providers and supported recurring-payment capabilities.
+Which enterprise plan includes custom domains/white-label PWA, and whether a separate fee applies.
+Whether a customer can be attached to multiple installers simultaneously and the dispute/transfer authority for installation ownership.
+Applicable privacy, consumer, electronic-communications and payment obligations in each launch jurisdiction.
+Production identity provider, SMS/voice providers, email provider, cloud region, database engine and secrets-management service.
+17. Final implementation principles
+One platform identity per person; multiple independently verified credentials.
+Organisation membership, installation access and subscription are distinct relationships.
+Organisation and customer subscriptions are separate billing scopes.
+The 14-day trial belongs to an eligible organisation workspace and starts at successful provisioning.
+A single PWA codebase serves the central brand and approved tenant-branded origins.
+PWA installation is user-initiated and browser-dependent; never promise silent or forced installation.
+Tenant identity is resolved and enforced server-side on every request and background task.
+Payment-provider events, not browser redirects, control subscription activation.
+Provisioning, billing and invitation workflows are durable, idempotent and auditable.
+No subscription state or AI recommendation can override electrical safety rules or installation-access controls.

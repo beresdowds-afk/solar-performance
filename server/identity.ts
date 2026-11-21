@@ -1,0 +1,458 @@
+import crypto from 'node:crypto';
+import type express from 'express';
+import { db, recordAuditEvent } from './db.ts';
+import type { AccountPurpose, PlatformUser, UserRole } from './types.ts';
+
+const AUTH_SECRET = process.env.AUTH_SESSION_SECRET || crypto.createHash('sha256').update('solar-intel-session-key-v1').digest('hex');
+
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function normalizePhoneE164(phone: string): string | null {
+  const cleaned = phone.replace(/[\s()-]/g, '');
+  if (/^\+[1-9]\d{7,14}$/.test(cleaned)) return cleaned;
+  // Support Nigeria local 11-digit format e.g. 0803... -> +234803...
+  if (/^0[789]\d{9}$/.test(cleaned)) return `+234${cleaned.slice(1)}`;
+  return null;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const target = Buffer.from(hex, 'hex');
+  if (derived.length !== target.length) return false;
+  return crypto.timingSafeEqual(derived, target);
+}
+
+export function sha256Hex(val: string): string {
+  return crypto.createHash('sha256').update(val).digest('hex');
+}
+
+export function hmacToken(val: string): string {
+  return crypto.createHmac('sha256', AUTH_SECRET).update(val).digest('hex');
+}
+
+export function validatePasswordStrength(password: string): string | null {
+  if (password.length < 8) return 'Password must be at least 8 characters long.';
+  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/\d/.test(password)) {
+    return 'Password must include uppercase, lowercase, and at least one number.';
+  }
+  return null;
+}
+
+export function parseCookies(req: express.Request): Record<string, string> {
+  const raw = req.header('cookie') || '';
+  const out: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      const v = part.slice(idx + 1).trim();
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+export function isRateLimitedChallenge(destination: string, channel: string): boolean {
+  const windowCutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) as cnt FROM verification_challenges
+       WHERE destination = ? AND channel = ? AND created_at > ?`
+    )
+    .get(destination, channel, windowCutoff) as { cnt: number };
+  return row.cnt >= 5;
+}
+
+export function issueVerificationChallenge(params: {
+  userId: string;
+  channel: 'email_verify' | 'phone_otp' | 'password_reset';
+  destination: string;
+}): { challengeId: string; code: string; expiresAt: string } {
+  const code =
+    params.channel === 'phone_otp'
+      ? String(crypto.randomInt(100000, 999999))
+      : crypto.randomBytes(18).toString('base64url');
+  const challengeId = `chl_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+
+  db.prepare(
+    `INSERT INTO verification_challenges (id, user_id, channel, destination, code_hash, attempts, max_attempts, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, 0, 5, ?, ?)`
+  ).run(challengeId, params.userId, params.channel, params.destination, hmacToken(code), expiresAt, now.toISOString());
+
+  return { challengeId, code, expiresAt };
+}
+
+export function redeemVerificationChallenge(params: {
+  channel: 'email_verify' | 'phone_otp' | 'password_reset';
+  destination: string;
+  code: string;
+}): { ok: true; userId: string } | { ok: false; error: string } {
+  const now = new Date().toISOString();
+  const row = db
+    .prepare(
+      `SELECT * FROM verification_challenges
+       WHERE channel = ? AND destination = ? AND consumed_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(params.channel, params.destination) as
+    | {
+        id: string;
+        user_id: string;
+        code_hash: string;
+        attempts: number;
+        max_attempts: number;
+        expires_at: string;
+      }
+    | undefined;
+
+  if (!row) {
+    return { ok: false, error: 'No active verification challenge found for this destination.' };
+  }
+
+  if (row.expires_at < now) {
+    return { ok: false, error: 'Verification code has expired. Request a fresh code.' };
+  }
+
+  if (row.attempts >= row.max_attempts) {
+    return { ok: false, error: 'Maximum verification attempts exceeded. Request a new code.' };
+  }
+
+  const submittedHash = hmacToken(params.code.trim());
+  const match =
+    submittedHash.length === row.code_hash.length &&
+    crypto.timingSafeEqual(Buffer.from(submittedHash), Buffer.from(row.code_hash));
+
+  if (!match) {
+    db.prepare('UPDATE verification_challenges SET attempts = attempts + 1 WHERE id = ?').run(row.id);
+    return { ok: false, error: 'Invalid verification code.' };
+  }
+
+  db.prepare('UPDATE verification_challenges SET consumed_at = ? WHERE id = ?').run(now, row.id);
+  return { ok: true, userId: row.user_id };
+}
+
+export function createUserSession(params: {
+  userId: string;
+  activeOrgId: string | null;
+  deviceLabel: string;
+  platform: string;
+  browser: string;
+  origin: string;
+  mfaVerified?: boolean;
+}): { rawSessionToken: string; rawCsrfToken: string; sessionId: string; deviceId: string; expiresAt: string } {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 7 * 86400 * 1000).toISOString();
+  const deviceId = `dev_${crypto.randomUUID().slice(0, 10)}`;
+  const sessionId = `ses_${crypto.randomUUID().slice(0, 10)}`;
+  const rawSessionToken = crypto.randomBytes(32).toString('base64url');
+  const rawCsrfToken = crypto.randomBytes(24).toString('base64url');
+
+  db.prepare(
+    `INSERT INTO user_devices (id, user_id, device_label, platform, browser, origin, last_seen_at, trusted_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    deviceId,
+    params.userId,
+    params.deviceLabel.slice(0, 80),
+    params.platform.slice(0, 40),
+    params.browser.slice(0, 40),
+    params.origin.slice(0, 120),
+    now.toISOString(),
+    now.toISOString()
+  );
+
+  db.prepare(
+    `INSERT INTO user_sessions (id, user_id, session_hash, csrf_token_hash, device_id, active_org_id, mfa_verified, created_at, last_seen_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    sessionId,
+    params.userId,
+    sha256Hex(rawSessionToken),
+    sha256Hex(rawCsrfToken),
+    deviceId,
+    params.activeOrgId,
+    params.mfaVerified ? 1 : 0,
+    now.toISOString(),
+    now.toISOString(),
+    expiresAt
+  );
+
+  return { rawSessionToken, rawCsrfToken, sessionId, deviceId, expiresAt };
+}
+
+export function resolveCookieSession(req: express.Request): {
+  sessionId: string;
+  deviceId: string;
+  user: PlatformUser;
+  activeOrgId: string | null;
+  csrfTokenHash: string;
+} | null {
+  const cookies = parseCookies(req);
+  const bearer = req.header('authorization')?.replace(/^Bearer\s+/i, '');
+  const rawToken = cookies.sp_session || bearer;
+  if (!rawToken) return null;
+
+  const now = new Date().toISOString();
+  const sess = db
+    .prepare(
+      `SELECT s.*, d.revoked_at as device_revoked_at
+       FROM user_sessions s
+       JOIN user_devices d ON d.id = s.device_id
+       WHERE s.session_hash = ? AND s.revoked_at IS NULL AND d.revoked_at IS NULL AND s.expires_at > ?`
+    )
+    .get(sha256Hex(rawToken), now) as
+    | {
+        id: string;
+        user_id: string;
+        device_id: string;
+        active_org_id: string | null;
+        csrf_token_hash: string;
+      }
+    | undefined;
+
+  if (!sess) return null;
+
+  const user = db
+    .prepare(`SELECT * FROM platform_users WHERE id = ? AND status != 'DEACTIVATED' AND status != 'LOCKED'`)
+    .get(sess.user_id) as PlatformUser | undefined;
+
+  if (!user) return null;
+
+  db.prepare('UPDATE user_sessions SET last_seen_at = ? WHERE id = ?').run(now, sess.id);
+  db.prepare('UPDATE user_devices SET last_seen_at = ? WHERE id = ?').run(now, sess.device_id);
+
+  return {
+    sessionId: sess.id,
+    deviceId: sess.device_id,
+    user,
+    activeOrgId: sess.active_org_id,
+    csrfTokenHash: sess.csrf_token_hash,
+  };
+}
+
+export function getUserProfileSummary(userId: string) {
+  const user = db.prepare('SELECT * FROM platform_users WHERE id = ?').get(userId) as PlatformUser | undefined;
+  if (!user) return null;
+
+  const contacts = db
+    .prepare(
+      'SELECT id, contact_type, contact_value_normalized, is_primary, verification_status, verified_at FROM user_contacts WHERE user_id = ?'
+    )
+    .all(userId);
+
+  const identities = db
+    .prepare(
+      'SELECT id, provider, email_normalized, phone_e164, credential_status, verified_at, created_at FROM user_identities WHERE user_id = ?'
+    )
+    .all(userId);
+
+  const memberships = db
+    .prepare(
+      `SELECT m.*, t.name as organisation_name, op.onboarding_stage, op.completed_stages_json
+       FROM organisation_memberships m
+       JOIN tenants t ON t.id = m.organisation_id
+       LEFT JOIN organisation_profiles op ON op.organisation_id = m.organisation_id
+       WHERE m.user_id = ? AND m.status = 'ACTIVE'`
+    )
+    .all(userId);
+
+  const grants = db
+    .prepare(
+      `SELECT g.*, i.site_name, i.city, t.name as organisation_name
+       FROM installation_access_grants g
+       JOIN installations i ON i.id = g.installation_id
+       JOIN tenants t ON t.id = g.organisation_id
+       WHERE g.user_id = ? AND g.status = 'ACTIVE'`
+    )
+    .all(userId)
+    .map((g: Record<string, unknown>) => ({
+      ...g,
+      permission_set: JSON.parse(String(g.permission_set_json || '[]')),
+    }));
+
+  const consents = db
+    .prepare('SELECT consent_type, policy_version, accepted_at, locale FROM user_consents WHERE user_id = ? AND withdrawn_at IS NULL')
+    .all(userId);
+
+  return {
+    user,
+    contacts,
+    identities,
+    memberships,
+    installation_grants: grants,
+    consents,
+  };
+}
+
+export function createPkcePair(): { verifier: string; challenge: string } {
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+}
+
+export function ensureUserRoleCompatibility(role: string): UserRole {
+  const valid: UserRole[] = [
+    'platform_admin',
+    'knowledge_curator',
+    'installer_principal',
+    'support_agent',
+    'technician',
+    'customer',
+    'contributor',
+  ];
+  return valid.includes(role as UserRole) ? (role as UserRole) : 'support_agent';
+}
+
+export function logIdentityAudit(params: {
+  orgId?: string | null;
+  userId: string;
+  role?: UserRole;
+  action: string;
+  resourceType: string;
+  resourceId: string;
+  details: Record<string, unknown>;
+}) {
+  const fallbackTenant =
+    params.orgId ||
+    ((db.prepare('SELECT id FROM tenants LIMIT 1').get() as { id: string } | undefined)?.id ?? 'tenant-helios-ng');
+  recordAuditEvent({
+    tenant_id: fallbackTenant,
+    actor_user_id: params.userId,
+    actor_role: params.role || 'customer',
+    action: params.action,
+    resource_type: params.resourceType,
+    resource_id: params.resourceId,
+    details: params.details,
+  });
+}
+
+export function registerAccountFromRegistration(params: {
+  displayName: string;
+  purpose: AccountPurpose;
+  method: 'email_password' | 'phone_otp';
+  email?: string;
+  phone?: string;
+  password?: string;
+  countryCode?: string;
+  timezone?: string;
+  locale?: string;
+  acceptedTerms: boolean;
+}) {
+  const now = new Date().toISOString();
+  const userId = `pusr_${crypto.randomUUID().slice(0, 10)}`;
+
+  if (!params.acceptedTerms) {
+    throw new Error('CONSENT_REQUIRED: Terms of service and privacy notice acceptance is required.');
+  }
+
+  let normalizedEmail: string | null = null;
+  let normalizedPhone: string | null = null;
+  let pwdHash: string | null = null;
+
+  if (params.method === 'email_password') {
+    if (!params.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(params.email.trim())) {
+      throw new Error('INVALID_EMAIL: Enter a valid email address.');
+    }
+    normalizedEmail = normalizeEmail(params.email);
+    const pwdErr = validatePasswordStrength(params.password || '');
+    if (pwdErr) throw new Error(`WEAK_PASSWORD: ${pwdErr}`);
+    pwdHash = hashPassword(params.password!);
+
+    const existing = db
+      .prepare(`SELECT id FROM user_contacts WHERE contact_type = 'email' AND contact_value_normalized = ?`)
+      .get(normalizedEmail);
+    if (existing) {
+      throw new Error('IDENTITY_EXISTS: An account with this email already exists. Sign in or link your account.');
+    }
+  } else {
+    normalizedPhone = normalizePhoneE164(params.phone || '');
+    if (!normalizedPhone) {
+      throw new Error('INVALID_PHONE: Enter a valid phone number in E.164 (e.g. +234803...) or local Nigerian format.');
+    }
+    const existing = db
+      .prepare(`SELECT id FROM user_contacts WHERE contact_type = 'phone' AND contact_value_normalized = ?`)
+      .get(normalizedPhone);
+    if (existing) {
+      throw new Error('IDENTITY_EXISTS: An account with this phone number already exists. Sign in with Phone OTP.');
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO platform_users (id, display_name, status, account_purpose, country_code, locale, timezone, created_at, updated_at)
+     VALUES (?, ?, 'CONTACT_VERIFICATION_PENDING', ?, ?, ?, ?, ?, ?)`
+  ).run(
+    userId,
+    params.displayName.trim(),
+    params.purpose,
+    params.countryCode || 'NG',
+    params.locale || 'en-NG',
+    params.timezone || 'Africa/Lagos',
+    now,
+    now
+  );
+
+  if (normalizedEmail) {
+    db.prepare(
+      `INSERT INTO user_contacts (id, user_id, contact_type, contact_value_normalized, is_primary, verification_status)
+       VALUES (?, ?, 'email', ?, 1, 'UNVERIFIED')`
+    ).run(`cnt_${crypto.randomUUID().slice(0, 8)}`, userId, normalizedEmail);
+
+    db.prepare(
+      `INSERT INTO user_identities (id, user_id, provider, provider_subject, email_normalized, password_hash, credential_status, created_at)
+       VALUES (?, ?, 'email_password', ?, ?, ?, 'ACTIVE', ?)`
+    ).run(`idn_${crypto.randomUUID().slice(0, 8)}`, userId, normalizedEmail, normalizedEmail, pwdHash, now);
+  }
+
+  if (normalizedPhone) {
+    db.prepare(
+      `INSERT INTO user_contacts (id, user_id, contact_type, contact_value_normalized, is_primary, verification_status)
+       VALUES (?, ?, 'phone', ?, 1, 'UNVERIFIED')`
+    ).run(`cnt_${crypto.randomUUID().slice(0, 8)}`, userId, normalizedPhone);
+
+    db.prepare(
+      `INSERT INTO user_identities (id, user_id, provider, provider_subject, phone_e164, credential_status, created_at)
+       VALUES (?, ?, 'phone_otp', ?, ?, 'ACTIVE', ?)`
+    ).run(`idn_${crypto.randomUUID().slice(0, 8)}`, userId, normalizedPhone, normalizedPhone, now);
+  }
+
+  db.prepare(
+    `INSERT INTO user_consents (id, user_id, consent_type, policy_version, accepted_at, source, locale)
+     VALUES (?, ?, 'terms_and_privacy', 'v1.1-2026-11-20', ?, 'self_registration', ?)`
+  ).run(`cns_${crypto.randomUUID().slice(0, 8)}`, userId, now, params.locale || 'en-NG');
+
+  const challenge = normalizedEmail
+    ? issueVerificationChallenge({ userId, channel: 'email_verify', destination: normalizedEmail })
+    : issueVerificationChallenge({ userId, channel: 'phone_otp', destination: normalizedPhone! });
+
+  logIdentityAudit({
+    userId,
+    action: 'USER_REGISTERED',
+    resourceType: 'platform_user',
+    resourceId: userId,
+    details: { method: params.method, purpose: params.purpose },
+  });
+
+  return {
+    userId,
+    destination: normalizedEmail || normalizedPhone!,
+    channel: normalizedEmail ? ('email_verify' as const) : ('phone_otp' as const),
+    challenge,
+  };
+}
