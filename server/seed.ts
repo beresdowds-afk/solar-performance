@@ -1205,7 +1205,47 @@ export function seedPhase57IfEmpty(): void {
   );
 }
 
+function syncLegacyUsersToPlatform(): void {
+  const nowIso = new Date().toISOString();
+  const legacyUsers = db.prepare('SELECT id, tenant_id, name, email, role FROM tenant_users').all() as Array<{
+    id: string;
+    tenant_id: string;
+    name: string;
+    email: string;
+    role: string;
+  }>;
+
+  const insertPUser = db.prepare(
+    `INSERT OR IGNORE INTO platform_users (id, display_name, status, account_purpose, country_code, locale, timezone, created_at, updated_at)
+     VALUES (?, ?, 'ACTIVE', ?, 'NG', 'en-NG', 'Africa/Lagos', ?, ?)`
+  );
+  const insertContact = db.prepare(
+    `INSERT OR IGNORE INTO user_contacts (id, user_id, contact_type, contact_value_normalized, is_primary, verification_status, verified_at)
+     VALUES (?, ?, 'email', ?, 1, 'VERIFIED', ?)`
+  );
+  const insertIdentity = db.prepare(
+    `INSERT OR IGNORE INTO user_identities (id, user_id, provider, provider_subject, email_normalized, credential_status, verified_at, created_at)
+     VALUES (?, ?, 'email_password', ?, ?, 'ACTIVE', ?, ?)`
+  );
+  const insertMembership = db.prepare(
+    `INSERT OR IGNORE INTO organisation_memberships (id, organisation_id, user_id, legacy_tenant_user_id, role_key, status, joined_at)
+     VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?)`
+  );
+
+  for (const u of legacyUsers) {
+    const purpose = u.role === 'customer' ? 'customer' : 'organisation';
+    insertPUser.run(u.id, u.name, purpose, nowIso, nowIso);
+    const normEmail = u.email.trim().toLowerCase();
+    insertContact.run(`cnt_${u.id}`, u.id, normEmail, nowIso);
+    insertIdentity.run(`ident_${u.id}`, u.id, normEmail, normEmail, nowIso, nowIso);
+    if (u.role !== 'customer') {
+      insertMembership.run(`mem_${u.id}`, u.tenant_id, u.id, u.id, u.role, nowIso);
+    }
+  }
+}
+
 export function seedV11IfEmpty(): void {
+  syncLegacyUsersToPlatform();
   const planCount = (db.prepare('SELECT COUNT(*) as cnt FROM plans').get() as { cnt: number }).cnt;
   if (planCount > 0) return;
 
@@ -1386,42 +1426,8 @@ export function seedV11IfEmpty(): void {
      VALUES (?, ?, ?, 'VERIFIED', ?, 1, ?, ?)`
   ).run('dom-helios-portal', 'tenant-helios-ng', 'portal.heliosgrid.ng', 'sp-verify-helios-9842', iso(now), iso(now));
 
-  // 3. Seed Canonical Platform Users + Verified Contacts + Org Memberships
-  const legacyUsers = db.prepare('SELECT * FROM tenant_users').all() as Array<{
-    id: string;
-    tenant_id: string;
-    name: string;
-    email: string;
-    role: string;
-  }>;
-
-  const insertPUser = db.prepare(
-    `INSERT OR IGNORE INTO platform_users (id, display_name, status, account_purpose, country_code, locale, timezone, created_at, updated_at)
-     VALUES (?, ?, 'ACTIVE', ?, 'NG', 'en-NG', 'Africa/Lagos', ?, ?)`
-  );
-  const insertContact = db.prepare(
-    `INSERT OR IGNORE INTO user_contacts (id, user_id, contact_type, contact_value_normalized, is_primary, verification_status, verified_at)
-     VALUES (?, ?, 'email', ?, 1, 'VERIFIED', ?)`
-  );
-  const insertIdentity = db.prepare(
-    `INSERT OR IGNORE INTO user_identities (id, user_id, provider, provider_subject, email_normalized, credential_status, verified_at, created_at)
-     VALUES (?, ?, 'email_password', ?, ?, 'ACTIVE', ?, ?)`
-  );
-  const insertMembership = db.prepare(
-    `INSERT OR IGNORE INTO organisation_memberships (id, organisation_id, user_id, legacy_tenant_user_id, role_key, status, joined_at)
-     VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?)`
-  );
-
-  for (const u of legacyUsers) {
-    const purpose = u.role === 'customer' ? 'customer' : 'organisation';
-    insertPUser.run(u.id, u.name, purpose, iso(now), iso(now));
-    const normEmail = u.email.trim().toLowerCase();
-    insertContact.run(`cnt_${u.id}`, u.id, normEmail, iso(now));
-    insertIdentity.run(`ident_${u.id}`, u.id, normEmail, normEmail, iso(now), iso(now));
-    if (u.role !== 'customer') {
-      insertMembership.run(`mem_${u.id}`, u.tenant_id, u.id, u.id, u.role, iso(now));
-    }
-  }
+  // 3. Mirror Legacy Users idempotently
+  syncLegacyUsersToPlatform();
 
   // Explicit Customer Installation Access Grant for Folake Adeyemi (never implicit email matching!)
   const lekkiInst = db.prepare(`SELECT id, tenant_id FROM installations WHERE customer_id = 'cust-adeyemi' LIMIT 1`).get() as

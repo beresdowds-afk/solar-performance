@@ -3,7 +3,106 @@ import type express from 'express';
 import { db, recordAuditEvent } from './db.ts';
 import type { AccountPurpose, PlatformUser, UserRole } from './types.ts';
 
-const AUTH_SECRET = process.env.AUTH_SESSION_SECRET || crypto.createHash('sha256').update('solar-intel-session-key-v1').digest('hex');
+const AUTH_SECRET = process.env.AUTH_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const MFA_ENC_KEY = crypto.createHash('sha256').update(AUTH_SECRET).digest();
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function generateTotpSecret(): string {
+  const bytes = crypto.randomBytes(20);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const b of bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+function decodeBase32(secret: string): Buffer {
+  const clean = secret.toUpperCase().replace(/[^A-Z2-7]/g, '');
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 255);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+export function computeTotpCode(base32Secret: string, stepOffset = 0): string {
+  const key = decodeBase32(base32Secret);
+  const counter = Math.floor(Date.now() / 1000 / 30) + stepOffset;
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(counter));
+  const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    (((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff)) %
+    1000000;
+  return String(code).padStart(6, '0');
+}
+
+export function verifyTotpCode(base32Secret: string, submittedCode: string): boolean {
+  const clean = submittedCode.replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(clean)) return false;
+  for (const offset of [-1, 0, 1]) {
+    const expected = computeTotpCode(base32Secret, offset);
+    if (crypto.timingSafeEqual(Buffer.from(clean), Buffer.from(expected))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function encryptMfaSecret(secret: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', MFA_ENC_KEY, iv);
+  const enc = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+}
+
+export function decryptMfaSecret(ciphertext: string): string {
+  const [ivHex, tagHex, encHex] = ciphertext.split(':');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', MFA_ENC_KEY, Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([decipher.update(Buffer.from(encHex, 'hex')), decipher.final()]).toString('utf8');
+}
+
+export function rotateUserSession(sessionId: string, mfaVerified?: boolean): { rawSessionToken: string; rawCsrfToken: string } {
+  const rawSessionToken = crypto.randomBytes(32).toString('base64url');
+  const rawCsrfToken = crypto.randomBytes(24).toString('base64url');
+  const now = new Date().toISOString();
+  if (typeof mfaVerified === 'boolean') {
+    db.prepare(
+      `UPDATE user_sessions SET session_hash = ?, csrf_token_hash = ?, mfa_verified = ?, last_seen_at = ? WHERE id = ?`
+    ).run(sha256Hex(rawSessionToken), sha256Hex(rawCsrfToken), mfaVerified ? 1 : 0, now, sessionId);
+  } else {
+    db.prepare(
+      `UPDATE user_sessions SET session_hash = ?, csrf_token_hash = ?, last_seen_at = ? WHERE id = ?`
+    ).run(sha256Hex(rawSessionToken), sha256Hex(rawCsrfToken), now, sessionId);
+  }
+  return { rawSessionToken, rawCsrfToken };
+}
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
@@ -203,6 +302,7 @@ export function resolveCookieSession(req: express.Request): {
   user: PlatformUser;
   activeOrgId: string | null;
   csrfTokenHash: string;
+  mfaVerified: boolean;
 } | null {
   const cookies = parseCookies(req);
   const bearer = req.header('authorization')?.replace(/^Bearer\s+/i, '');
@@ -224,13 +324,16 @@ export function resolveCookieSession(req: express.Request): {
         device_id: string;
         active_org_id: string | null;
         csrf_token_hash: string;
+        mfa_verified: number;
       }
     | undefined;
 
   if (!sess) return null;
 
   const user = db
-    .prepare(`SELECT * FROM platform_users WHERE id = ? AND status != 'DEACTIVATED' AND status != 'LOCKED'`)
+    .prepare(
+      `SELECT * FROM platform_users WHERE id = ? AND status NOT IN ('DEACTIVATED', 'LOCKED', 'SUSPENDED')`
+    )
     .get(sess.user_id) as PlatformUser | undefined;
 
   if (!user) return null;
@@ -244,6 +347,7 @@ export function resolveCookieSession(req: express.Request): {
     user,
     activeOrgId: sess.active_org_id,
     csrfTokenHash: sess.csrf_token_hash,
+    mfaVerified: Boolean(sess.mfa_verified),
   };
 }
 

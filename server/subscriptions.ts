@@ -3,8 +3,7 @@ import { db, recordAuditEvent } from './db.ts';
 import type { EntitlementDecision, SubscriptionScopeType } from './types.ts';
 
 const WEBHOOK_SECRET =
-  process.env.PAYMENT_WEBHOOK_SECRET ||
-  crypto.createHash('sha256').update('solar-intel-webhook-secret-v1').digest('hex');
+  process.env.PAYMENT_WEBHOOK_SECRET || crypto.randomBytes(32).toString('hex');
 
 export function getWebhookSigningKeyFingerprint(): string {
   return `hmac-sha256:${crypto.createHash('sha256').update(WEBHOOK_SECRET).digest('hex').slice(0, 12)}`;
@@ -180,6 +179,16 @@ export function provisionOrganisationIdempotent(params: {
       insertStep.run(`pstp_${crypto.randomUUID().slice(0, 8)}`, jobId, stepKey, isoNow, isoNow, ref);
     }
 
+    db.prepare(
+      `INSERT INTO outbox_events (id, aggregate_type, aggregate_id, event_type, payload_json, created_at, attempts)
+       VALUES (?, 'organisation', ?, 'organisation.provisioned', ?, ?, 0)`
+    ).run(
+      `obx_${crypto.randomUUID().slice(0, 10)}`,
+      orgId,
+      JSON.stringify({ organisation_id: orgId, job_id: jobId, subscription_id: subId, trial_ends_at: trialEnds }),
+      isoNow
+    );
+
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -222,6 +231,33 @@ export function evaluateEntitlement(params: {
   featureKey: string;
 }): EntitlementDecision {
   const nowIso = new Date().toISOString();
+  const period = nowIso.slice(0, 7);
+
+  // Check active audited entitlement override first (Section 5.7 & 8.3)
+  const overrideRow = db
+    .prepare(
+      `SELECT * FROM entitlement_overrides
+       WHERE scope_type = ? AND scope_id = ? AND feature_key = ?
+         AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?)
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(params.scopeType, params.scopeId, params.featureKey, nowIso, nowIso) as
+    | { enabled: number; limit_value: number | null; reason: string }
+    | undefined;
+
+  if (overrideRow) {
+    return {
+      scope: { type: params.scopeType, id: params.scopeId },
+      feature: params.featureKey,
+      enabled: Boolean(overrideRow.enabled),
+      limit: { metric: 'override', value: overrideRow.limit_value },
+      usage: { current: 0, period },
+      source: 'override',
+      reason: overrideRow.reason || 'contract_override',
+      effective_at: nowIso,
+    };
+  }
+
   const sub = db
     .prepare(
       `SELECT s.*, p.name as plan_name, p.features_json
@@ -247,7 +283,7 @@ export function evaluateEntitlement(params: {
       feature: params.featureKey,
       enabled: false,
       limit: { metric: 'access', value: 0 },
-      usage: { current: 0, period: nowIso.slice(0, 7) },
+      usage: { current: 0, period },
       source: 'none',
       reason: 'no_active_subscription',
       effective_at: nowIso,
@@ -273,7 +309,6 @@ export function evaluateEntitlement(params: {
   const feat = features.find((f) => f.feature_key === params.featureKey);
 
   // Sum real usage from usage_records + active counts
-  const period = nowIso.slice(0, 7);
   const usageRow = db
     .prepare(
       `SELECT COALESCE(SUM(quantity), 0) as total FROM usage_records
@@ -439,6 +474,17 @@ export function processVerifiedPaymentWebhook(params: {
     } else if (params.eventType === 'subscription.cancelled') {
       db.prepare(`UPDATE subscriptions SET status = 'CANCELLED' WHERE id = ?`).run(sub.id);
     }
+
+    db.prepare(
+      `INSERT INTO outbox_events (id, aggregate_type, aggregate_id, event_type, payload_json, created_at, attempts)
+       VALUES (?, 'subscription', ?, ?, ?, ?, 0)`
+    ).run(
+      `obx_${crypto.randomUUID().slice(0, 10)}`,
+      sub.id,
+      `billing.${params.eventType}`,
+      JSON.stringify({ billing_event_id: eventId, scope_type: sub.scope_type, scope_id: sub.scope_id, amount_minor: params.amountMinor }),
+      nowIso
+    );
 
     db.exec('COMMIT');
   } catch (err) {

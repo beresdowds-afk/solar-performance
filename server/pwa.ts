@@ -1,10 +1,9 @@
 import crypto from 'node:crypto';
 import { db } from './db.ts';
 
-const PUSH_KEY = crypto
-  .createHash('sha256')
-  .update(process.env.PUSH_ENCRYPTION_KEY || 'solar-intel-push-enc-key-v1')
-  .digest();
+const PUSH_KEY = process.env.PUSH_ENCRYPTION_KEY
+  ? crypto.createHash('sha256').update(process.env.PUSH_ENCRYPTION_KEY).digest()
+  : crypto.randomBytes(32);
 
 export function encryptSensitivePushField(plaintext: string): string {
   const iv = crypto.randomBytes(12);

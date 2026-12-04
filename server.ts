@@ -18,6 +18,8 @@ import { runLyraDiagnostic } from './server/lyra.ts';
 import { seedIfEmpty, seedPhase57IfEmpty, seedV11IfEmpty } from './server/seed.ts';
 import { resolveCookieSession } from './server/identity.ts';
 import { registerV1Routes } from './server/v1Routes.ts';
+import { registerAdminRoutes } from './server/adminRoutes.ts';
+import { evaluateEntitlement } from './server/subscriptions.ts';
 import { ingestAdapterTelemetry } from './server/telemetryAdapters.ts';
 import { getInstallationWeather } from './server/weather.ts';
 import type { AdapterType, EquipmentModel, Installation, LoadItem, TelemetryPoint, TenantUser, UserRole } from './server/types.ts';
@@ -36,6 +38,15 @@ app.use(
     },
   })
 );
+
+// Correlation ID middleware (Section 12.2: X-Request-ID propagation)
+app.use((req, res, next) => {
+  const incoming = String(req.header('x-request-id') || '').trim();
+  const safeId = /^[A-Za-z0-9._-]{4,128}$/.test(incoming) ? incoming : `req_${crypto.randomUUID()}`;
+  (req as unknown as { requestId?: string }).requestId = safeId;
+  res.setHeader('X-Request-ID', safeId);
+  next();
+});
 
 interface AuthContext {
   tenantId: string;
@@ -126,12 +137,12 @@ function resolveTenantContext(req: express.Request): AuthContext | null {
       }
     }
 
-    // Authenticated customer with no org membership yet: resolve to first granted org or personal customer scope
+    // Authenticated customer with no org membership yet: resolve strictly to granted org or isolated personal scope
     const anyGrant = db
       .prepare(`SELECT organisation_id FROM installation_access_grants WHERE user_id = ? AND status = 'ACTIVE' LIMIT 1`)
       .get(cookieSess.user.id) as { organisation_id: string } | undefined;
 
-    const scopedTenant = anyGrant?.organisation_id || 'tenant-helios-ng';
+    const scopedTenant = anyGrant?.organisation_id || '__customer_unlinked__';
     return {
       tenantId: scopedTenant,
       user: {
@@ -190,6 +201,25 @@ function requireAuth(req: express.Request, res: express.Response): AuthContext |
     return null;
   }
   return ctx;
+}
+
+function getActiveInstallationGrant(installationId: string, userId: string): { id: string; organisation_id: string } | undefined {
+  return db
+    .prepare(
+      `SELECT id, organisation_id FROM installation_access_grants
+       WHERE installation_id = ? AND user_id = ? AND status = 'ACTIVE' LIMIT 1`
+    )
+    .get(installationId, userId) as { id: string; organisation_id: string } | undefined;
+}
+
+function rejectIfCustomer(ctx: AuthContext, res: express.Response, resourceLabel: string): boolean {
+  if (ctx.user.role === 'customer') {
+    res.status(403).json({
+      error: `CUSTOMER_ACCESS_DENIED (TEN-007): Customer accounts cannot access internal ${resourceLabel}.`,
+    });
+    return true;
+  }
+  return false;
 }
 
 // 1. Workspace Context (Tenants, Users, Active Session)
@@ -457,6 +487,11 @@ app.post('/api/installations/:id/loads', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
+  if (ctx.user.role === 'customer' && !getActiveInstallationGrant(req.params.id, ctx.user.id)) {
+    res.status(403).json({ error: 'CUSTOMER_ACCESS_DENIED: No active installation access grant for this site.' });
+    return;
+  }
+
   const inst = db
     .prepare('SELECT * FROM installations WHERE id = ? AND tenant_id = ?')
     .get(req.params.id, ctx.tenantId) as { id: string; current_revision: number } | undefined;
@@ -536,6 +571,11 @@ app.post('/api/installations/:id/loads', (req, res) => {
 app.post('/api/installations/:id/manual-reading', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+
+  if (ctx.user.role === 'customer' && !getActiveInstallationGrant(req.params.id, ctx.user.id)) {
+    res.status(403).json({ error: 'CUSTOMER_ACCESS_DENIED: No active installation access grant for this site.' });
+    return;
+  }
 
   const inst = db
     .prepare('SELECT * FROM installations WHERE id = ? AND tenant_id = ?')
@@ -863,20 +903,34 @@ app.get('/api/cases', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
-  const cases = db
-    .prepare(
-      `SELECT sc.*, i.site_name as installation_name, c.name as customer_name
-       FROM support_cases sc
-       JOIN installations i ON i.id = sc.installation_id
-       JOIN customers c ON c.id = sc.customer_id
-       WHERE sc.tenant_id = ?
-       ORDER BY sc.updated_at DESC`
-    )
-    .all(ctx.tenantId)
-    .map((row: Record<string, unknown>) => ({
-      ...row,
-      safety_flagged: Boolean(row.safety_flagged),
-    }));
+  const rawCases =
+    ctx.user.role === 'customer'
+      ? (db
+          .prepare(
+            `SELECT sc.*, i.site_name as installation_name, c.name as customer_name
+             FROM support_cases sc
+             JOIN installations i ON i.id = sc.installation_id
+             JOIN customers c ON c.id = sc.customer_id
+             JOIN installation_access_grants g ON g.installation_id = sc.installation_id
+             WHERE g.user_id = ? AND g.status = 'ACTIVE'
+             ORDER BY sc.updated_at DESC`
+          )
+          .all(ctx.user.id) as Array<Record<string, unknown>>)
+      : (db
+          .prepare(
+            `SELECT sc.*, i.site_name as installation_name, c.name as customer_name
+             FROM support_cases sc
+             JOIN installations i ON i.id = sc.installation_id
+             JOIN customers c ON c.id = sc.customer_id
+             WHERE sc.tenant_id = ?
+             ORDER BY sc.updated_at DESC`
+          )
+          .all(ctx.tenantId) as Array<Record<string, unknown>>);
+
+  const cases = rawCases.map((row: Record<string, unknown>) => ({
+    ...row,
+    safety_flagged: Boolean(row.safety_flagged),
+  }));
 
   res.json({ cases });
 });
@@ -884,6 +938,19 @@ app.get('/api/cases', (req, res) => {
 app.post('/api/cases', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+
+  // PWA-009: Idempotent draft submission / sync via Idempotency-Key header
+  const rawIdempotencyKey = String(req.header('idempotency-key') || '').trim();
+  const scopedIdempotencyKey = rawIdempotencyKey ? `${ctx.user.id}:${rawIdempotencyKey}` : '';
+  if (scopedIdempotencyKey) {
+    const existingIdem = db
+      .prepare(`SELECT case_id FROM case_idempotency_keys WHERE idempotency_key = ?`)
+      .get(scopedIdempotencyKey) as { case_id: string } | undefined;
+    if (existingIdem) {
+      res.status(200).json({ id: existingIdem.case_id, idempotent: true });
+      return;
+    }
+  }
 
   const { installation_id, channel, title, symptom_description, run_lyra_immediately } = req.body as {
     installation_id: string;
@@ -893,9 +960,21 @@ app.post('/api/cases', (req, res) => {
     run_lyra_immediately?: boolean;
   };
 
+  let effectiveTenantId = ctx.tenantId;
+  if (ctx.user.role === 'customer') {
+    const grant = getActiveInstallationGrant(installation_id, ctx.user.id);
+    if (!grant) {
+      res.status(403).json({
+        error: 'CUSTOMER_ACCESS_DENIED (TEN-007): No active installation access grant for this site.',
+      });
+      return;
+    }
+    effectiveTenantId = grant.organisation_id;
+  }
+
   const inst = db
     .prepare('SELECT id, customer_id FROM installations WHERE id = ? AND tenant_id = ?')
-    .get(installation_id, ctx.tenantId) as { id: string; customer_id: string } | undefined;
+    .get(installation_id, effectiveTenantId) as { id: string; customer_id: string } | undefined;
 
   if (!inst) {
     res.status(404).json({ error: 'Installation not found in active tenant.' });
@@ -913,27 +992,34 @@ app.post('/api/cases', (req, res) => {
   db.prepare(
     `INSERT INTO support_cases (id, tenant_id, installation_id, customer_id, channel, title, symptom_description, category, state, safety_flagged, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'unknown', 'RECEIVED', 0, ?, ?)`
-  ).run(caseId, ctx.tenantId, inst.id, inst.customer_id, channel || 'web', title.trim(), symptom_description.trim(), now, now);
+  ).run(caseId, effectiveTenantId, inst.id, inst.customer_id, channel || 'web', title.trim(), symptom_description.trim(), now, now);
+
+  if (scopedIdempotencyKey) {
+    db.prepare(
+      `INSERT OR IGNORE INTO case_idempotency_keys (idempotency_key, tenant_id, case_id, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(scopedIdempotencyKey, effectiveTenantId, caseId, now);
+  }
 
   db.prepare(
     `INSERT INTO case_messages (id, tenant_id, case_id, sender_role, sender_name, body, evidence_tag, visibility, created_at)
      VALUES (?, ?, ?, 'customer', ?, ?, 'customer_reported_fact', 'customer_visible', ?)`
-  ).run(`msg_${crypto.randomUUID().slice(0, 8)}`, ctx.tenantId, caseId, ctx.user.name, symptom_description.trim(), now);
+  ).run(`msg_${crypto.randomUUID().slice(0, 8)}`, effectiveTenantId, caseId, ctx.user.name, symptom_description.trim(), now);
 
   recordAuditEvent({
-    tenant_id: ctx.tenantId,
+    tenant_id: effectiveTenantId,
     actor_user_id: ctx.user.id,
     actor_role: ctx.user.role,
     action: 'SUPPORT_CASE_CREATED',
     resource_type: 'support_case',
     resource_id: caseId,
-    details: { installation_id: inst.id, channel },
+    details: { installation_id: inst.id, channel, idempotency_key: rawIdempotencyKey || null },
   });
 
   if (run_lyra_immediately) {
     runLyraDiagnostic({
       caseId,
-      tenantId: ctx.tenantId,
+      tenantId: effectiveTenantId,
       actorUserId: ctx.user.id,
       actorRole: ctx.user.role,
     })
@@ -956,28 +1042,55 @@ app.get('/api/cases/:id', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
-  const sc = db
-    .prepare(
-      `SELECT sc.*, i.site_name as installation_name, c.name as customer_name
-       FROM support_cases sc
-       JOIN installations i ON i.id = sc.installation_id
-       JOIN customers c ON c.id = sc.customer_id
-       WHERE sc.id = ? AND sc.tenant_id = ?`
-    )
-    .get(req.params.id, ctx.tenantId) as Record<string, unknown> | undefined;
+  const sc =
+    ctx.user.role === 'customer'
+      ? (db
+          .prepare(
+            `SELECT sc.*, i.site_name as installation_name, c.name as customer_name
+             FROM support_cases sc
+             JOIN installations i ON i.id = sc.installation_id
+             JOIN customers c ON c.id = sc.customer_id
+             JOIN installation_access_grants g ON g.installation_id = sc.installation_id
+             WHERE sc.id = ? AND g.user_id = ? AND g.status = 'ACTIVE'`
+          )
+          .get(req.params.id, ctx.user.id) as Record<string, unknown> | undefined)
+      : (db
+          .prepare(
+            `SELECT sc.*, i.site_name as installation_name, c.name as customer_name
+             FROM support_cases sc
+             JOIN installations i ON i.id = sc.installation_id
+             JOIN customers c ON c.id = sc.customer_id
+             WHERE sc.id = ? AND sc.tenant_id = ?`
+          )
+          .get(req.params.id, ctx.tenantId) as Record<string, unknown> | undefined);
 
   if (!sc) {
-    res.status(404).json({ error: 'Support case not found in active tenant.' });
+    res.status(ctx.user.role === 'customer' ? 403 : 404).json({
+      error:
+        ctx.user.role === 'customer'
+          ? 'CUSTOMER_ACCESS_DENIED (TEN-007): No active installation access grant for this support case.'
+          : 'Support case not found in active tenant.',
+    });
     return;
   }
 
-  const messages = db
-    .prepare('SELECT * FROM case_messages WHERE case_id = ? AND tenant_id = ? ORDER BY created_at ASC')
-    .all(req.params.id, ctx.tenantId);
+  const caseTenantId = String(sc.tenant_id);
+  const messages =
+    ctx.user.role === 'customer'
+      ? db
+          .prepare(
+            `SELECT * FROM case_messages
+             WHERE case_id = ? AND tenant_id = ? AND visibility = 'customer_visible'
+             ORDER BY created_at ASC`
+          )
+          .all(req.params.id, caseTenantId)
+      : db
+          .prepare('SELECT * FROM case_messages WHERE case_id = ? AND tenant_id = ? ORDER BY created_at ASC')
+          .all(req.params.id, caseTenantId);
 
   const runs = db
     .prepare('SELECT * FROM diagnostic_runs WHERE case_id = ? AND tenant_id = ? ORDER BY created_at DESC')
-    .all(req.params.id, ctx.tenantId)
+    .all(req.params.id, caseTenantId)
     .map((r: Record<string, unknown>) => ({
       ...r,
       safety_triggered: Boolean(r.safety_triggered),
@@ -997,7 +1110,7 @@ app.get('/api/cases/:id', (req, res) => {
           .prepare(
             `SELECT * FROM calculation_runs WHERE tenant_id = ? AND id IN (${calcIds.map(() => '?').join(',')})`
           )
-          .all(ctx.tenantId, ...calcIds)
+          .all(caseTenantId, ...calcIds)
           .map((c: Record<string, unknown>) => ({
             ...c,
             inputs: JSON.parse(String(c.inputs_json)),
@@ -1021,11 +1134,26 @@ app.post('/api/cases/:id/messages', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
-  const sc = db
-    .prepare('SELECT id FROM support_cases WHERE id = ? AND tenant_id = ?')
-    .get(req.params.id, ctx.tenantId) as { id: string } | undefined;
+  const sc =
+    ctx.user.role === 'customer'
+      ? (db
+          .prepare(
+            `SELECT sc.id, sc.tenant_id FROM support_cases sc
+             JOIN installation_access_grants g ON g.installation_id = sc.installation_id
+             WHERE sc.id = ? AND g.user_id = ? AND g.status = 'ACTIVE'`
+          )
+          .get(req.params.id, ctx.user.id) as { id: string; tenant_id: string } | undefined)
+      : (db
+          .prepare('SELECT id, tenant_id FROM support_cases WHERE id = ? AND tenant_id = ?')
+          .get(req.params.id, ctx.tenantId) as { id: string; tenant_id: string } | undefined);
+
   if (!sc) {
-    res.status(404).json({ error: 'Support case not found in active tenant.' });
+    res.status(ctx.user.role === 'customer' ? 403 : 404).json({
+      error:
+        ctx.user.role === 'customer'
+          ? 'CUSTOMER_ACCESS_DENIED (TEN-007): No active installation access grant for this case.'
+          : 'Support case not found in active tenant.',
+    });
     return;
   }
 
@@ -1039,14 +1167,14 @@ app.post('/api/cases/:id/messages', (req, res) => {
   db.prepare(
     `INSERT INTO case_messages (id, tenant_id, case_id, sender_role, sender_name, body, evidence_tag, visibility, created_at)
      VALUES (?, ?, ?, ?, ?, ?, 'customer_reported_fact', 'customer_visible', ?)`
-  ).run(`msg_${crypto.randomUUID().slice(0, 8)}`, ctx.tenantId, sc.id, ctx.user.role, ctx.user.name, body.trim(), now);
+  ).run(`msg_${crypto.randomUUID().slice(0, 8)}`, sc.tenant_id, sc.id, ctx.user.role, ctx.user.name, body.trim(), now);
 
   db.prepare('UPDATE support_cases SET updated_at = ? WHERE id = ?').run(now, sc.id);
 
   if (trigger_lyra) {
     runLyraDiagnostic({
       caseId: sc.id,
-      tenantId: ctx.tenantId,
+      tenantId: sc.tenant_id,
       actorUserId: ctx.user.id,
       actorRole: ctx.user.role,
       additionalMessage: body.trim(),
@@ -1065,10 +1193,33 @@ app.post('/api/cases/:id/diagnose', async (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
+  const sc =
+    ctx.user.role === 'customer'
+      ? (db
+          .prepare(
+            `SELECT sc.id, sc.tenant_id FROM support_cases sc
+             JOIN installation_access_grants g ON g.installation_id = sc.installation_id
+             WHERE sc.id = ? AND g.user_id = ? AND g.status = 'ACTIVE'`
+          )
+          .get(req.params.id, ctx.user.id) as { id: string; tenant_id: string } | undefined)
+      : (db
+          .prepare('SELECT id, tenant_id FROM support_cases WHERE id = ? AND tenant_id = ?')
+          .get(req.params.id, ctx.tenantId) as { id: string; tenant_id: string } | undefined);
+
+  if (!sc) {
+    res.status(ctx.user.role === 'customer' ? 403 : 404).json({
+      error:
+        ctx.user.role === 'customer'
+          ? 'CUSTOMER_ACCESS_DENIED (TEN-007): No active installation access grant for this case.'
+          : 'Support case not found in active tenant.',
+    });
+    return;
+  }
+
   try {
     const result = await runLyraDiagnostic({
-      caseId: req.params.id,
-      tenantId: ctx.tenantId,
+      caseId: sc.id,
+      tenantId: sc.tenant_id,
       actorUserId: ctx.user.id,
       actorRole: ctx.user.role,
     });
@@ -1145,26 +1296,40 @@ app.post('/api/cases/:id/approve-draft', (req, res) => {
   res.json({ ok: true, approval_status: decision });
 });
 
-// 6. Field Operations & Work Orders (FSM-001..004)
+// 6. Field Operations & Work Orders (FSM-001..004, TEN-005 Technician Scoping, TEN-007 Customer Exclusion)
 app.get('/api/work-orders', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'field work orders')) return;
 
-  const orders = db
-    .prepare(
-      `SELECT wo.*, i.site_name, u.name as assigned_technician_name
-       FROM work_orders wo
-       JOIN installations i ON i.id = wo.installation_id
-       LEFT JOIN tenant_users u ON u.id = wo.assigned_technician_id
-       WHERE wo.tenant_id = ?
-       ORDER BY wo.created_at DESC`
-    )
-    .all(ctx.tenantId)
-    .map((wo: Record<string, unknown>) => ({
-      ...wo,
-      customer_confirmed: Boolean(wo.customer_confirmed),
-      inspection_plan: JSON.parse(String(wo.inspection_plan_json)),
-    }));
+  const rows =
+    ctx.user.role === 'technician'
+      ? db
+          .prepare(
+            `SELECT wo.*, i.site_name, u.name as assigned_technician_name
+             FROM work_orders wo
+             JOIN installations i ON i.id = wo.installation_id
+             LEFT JOIN tenant_users u ON u.id = wo.assigned_technician_id
+             WHERE wo.tenant_id = ? AND wo.assigned_technician_id = ?
+             ORDER BY wo.created_at DESC`
+          )
+          .all(ctx.tenantId, ctx.user.id)
+      : db
+          .prepare(
+            `SELECT wo.*, i.site_name, u.name as assigned_technician_name
+             FROM work_orders wo
+             JOIN installations i ON i.id = wo.installation_id
+             LEFT JOIN tenant_users u ON u.id = wo.assigned_technician_id
+             WHERE wo.tenant_id = ?
+             ORDER BY wo.created_at DESC`
+          )
+          .all(ctx.tenantId);
+
+  const orders = rows.map((wo: Record<string, unknown>) => ({
+    ...wo,
+    customer_confirmed: Boolean(wo.customer_confirmed),
+    inspection_plan: JSON.parse(String(wo.inspection_plan_json)),
+  }));
 
   res.json({ workOrders: orders });
 });
@@ -1172,13 +1337,23 @@ app.get('/api/work-orders', (req, res) => {
 app.patch('/api/work-orders/:id', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'field work orders')) return;
 
   const wo = db
     .prepare('SELECT * FROM work_orders WHERE id = ? AND tenant_id = ?')
-    .get(req.params.id, ctx.tenantId) as { id: string; case_id: string; status: string } | undefined;
+    .get(req.params.id, ctx.tenantId) as
+    | { id: string; case_id: string; status: string; assigned_technician_id: string | null }
+    | undefined;
 
   if (!wo) {
     res.status(404).json({ error: 'Work order not found in active tenant.' });
+    return;
+  }
+
+  if (ctx.user.role === 'technician' && wo.assigned_technician_id !== ctx.user.id) {
+    res.status(403).json({
+      error: 'TECHNICIAN_SCOPE_DENIED (TEN-005): Technicians may only update work orders assigned to them.',
+    });
     return;
   }
 
@@ -1251,10 +1426,11 @@ app.patch('/api/work-orders/:id', (req, res) => {
   res.json({ ok: true, status: nextStatus });
 });
 
-// 7. Immutable Audit Trail (Tenant-Scoped)
+// 7. Immutable Audit Trail (Tenant-Scoped, Staff Only)
 app.get('/api/audit-events', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'tenant audit logs')) return;
 
   const events = db
     .prepare('SELECT * FROM audit_events WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 80')
@@ -1271,6 +1447,7 @@ app.get('/api/audit-events', (req, res) => {
 app.get('/api/telemetry/integrations', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'telemetry integrations')) return;
 
   const integrations = db
     .prepare(
@@ -1301,6 +1478,24 @@ app.post('/api/telemetry/integrations', (req, res) => {
 
   if (!['installer_principal', 'platform_admin', 'technician'].includes(ctx.user.role)) {
     res.status(403).json({ error: 'Only Installer Principal, Technician, or Admin can register telemetry devices.' });
+    return;
+  }
+
+  // BILL-010: Server-side subscription entitlement enforcement for advanced telemetry connectors
+  const telemetryEnt = evaluateEntitlement({
+    scopeType: 'ORGANISATION',
+    scopeId: ctx.tenantId,
+    featureKey: 'advanced_telemetry',
+  });
+  if (!telemetryEnt.enabled) {
+    res.status(402).json({
+      error: {
+        code: 'SUBSCRIPTION_ENTITLEMENT_REQUIRED',
+        message: `Advanced telemetry device registration requires an active plan entitlement (${telemetryEnt.reason}).`,
+        feature_key: 'advanced_telemetry',
+        entitlement: telemetryEnt,
+      },
+    });
     return;
   }
 
@@ -1361,6 +1556,7 @@ app.post('/api/telemetry/integrations', (req, res) => {
 app.post('/api/telemetry/ingest', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'telemetry ingestion')) return;
 
   const { integration_id, topic, credential_fingerprint, payload } = req.body as {
     integration_id: string;
@@ -1390,6 +1586,7 @@ app.post('/api/telemetry/ingest', (req, res) => {
 app.patch('/api/telemetry/alerts/:id', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'telemetry alerts')) return;
 
   const { status } = req.body as { status: 'acknowledged' | 'resolved' };
   const alert = db
@@ -1414,51 +1611,78 @@ app.get('/api/operations/maintenance-warranty', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
-  const warranties = db
-    .prepare(
-      `SELECT w.*, i.site_name, m.manufacturer || ' ' || m.model_number as model_label
-       FROM warranty_records w
-       JOIN installations i ON i.id = w.installation_id
-       LEFT JOIN equipment_models m ON m.id = w.equipment_model_id
-       WHERE w.tenant_id = ?
-       ORDER BY w.created_at DESC`
-    )
-    .all(ctx.tenantId)
-    .map((w: Record<string, unknown>) => ({
-      ...w,
-      derived_status: deriveWarrantyStatus({
-        start_date: w.start_date ? String(w.start_date) : null,
-        term_months: Number(w.term_months),
-        proof_of_purchase_ref: w.proof_of_purchase_ref ? String(w.proof_of_purchase_ref) : null,
-      }),
-    }));
+  const rawWarranties =
+    ctx.user.role === 'customer'
+      ? (db
+          .prepare(
+            `SELECT w.*, i.site_name, m.manufacturer || ' ' || m.model_number as model_label
+             FROM warranty_records w
+             JOIN installations i ON i.id = w.installation_id
+             JOIN installation_access_grants g ON g.installation_id = w.installation_id
+             LEFT JOIN equipment_models m ON m.id = w.equipment_model_id
+             WHERE g.user_id = ? AND g.status = 'ACTIVE'
+             ORDER BY w.created_at DESC`
+          )
+          .all(ctx.user.id) as Array<Record<string, unknown>>)
+      : (db
+          .prepare(
+            `SELECT w.*, i.site_name, m.manufacturer || ' ' || m.model_number as model_label
+             FROM warranty_records w
+             JOIN installations i ON i.id = w.installation_id
+             LEFT JOIN equipment_models m ON m.id = w.equipment_model_id
+             WHERE w.tenant_id = ?
+             ORDER BY w.created_at DESC`
+          )
+          .all(ctx.tenantId) as Array<Record<string, unknown>>);
 
-  const schedules = db
-    .prepare(
-      `SELECT ms.*, i.site_name
-       FROM maintenance_schedules ms
-       JOIN installations i ON i.id = ms.installation_id
-       WHERE ms.tenant_id = ?
-       ORDER BY ms.next_due_at ASC`
-    )
-    .all(ctx.tenantId)
-    .map((s: Record<string, unknown>) => {
-      const dueMs = new Date(String(s.next_due_at)).getTime();
-      const daysToDue = (dueMs - Date.now()) / (1000 * 86400);
-      const derivedMaintStatus =
-        s.status === 'completed'
-          ? 'completed'
-          : daysToDue < 0
-            ? 'overdue'
-            : daysToDue <= 14
-              ? 'due_soon'
-              : 'scheduled';
-      return {
-        ...s,
-        checklist: JSON.parse(String(s.checklist_json)),
-        status: derivedMaintStatus,
-      };
-    });
+  const warranties = rawWarranties.map((w: Record<string, unknown>) => ({
+    ...w,
+    derived_status: deriveWarrantyStatus({
+      start_date: w.start_date ? String(w.start_date) : null,
+      term_months: Number(w.term_months),
+      proof_of_purchase_ref: w.proof_of_purchase_ref ? String(w.proof_of_purchase_ref) : null,
+    }),
+  }));
+
+  const rawSchedules =
+    ctx.user.role === 'customer'
+      ? (db
+          .prepare(
+            `SELECT ms.*, i.site_name
+             FROM maintenance_schedules ms
+             JOIN installations i ON i.id = ms.installation_id
+             JOIN installation_access_grants g ON g.installation_id = ms.installation_id
+             WHERE g.user_id = ? AND g.status = 'ACTIVE'
+             ORDER BY ms.next_due_at ASC`
+          )
+          .all(ctx.user.id) as Array<Record<string, unknown>>)
+      : (db
+          .prepare(
+            `SELECT ms.*, i.site_name
+             FROM maintenance_schedules ms
+             JOIN installations i ON i.id = ms.installation_id
+             WHERE ms.tenant_id = ?
+             ORDER BY ms.next_due_at ASC`
+          )
+          .all(ctx.tenantId) as Array<Record<string, unknown>>);
+
+  const schedules = rawSchedules.map((s: Record<string, unknown>) => {
+    const dueMs = new Date(String(s.next_due_at)).getTime();
+    const daysToDue = (dueMs - Date.now()) / (1000 * 86400);
+    const derivedMaintStatus =
+      s.status === 'completed'
+        ? 'completed'
+        : daysToDue < 0
+          ? 'overdue'
+          : daysToDue <= 14
+            ? 'due_soon'
+            : 'scheduled';
+    return {
+      ...s,
+      checklist: JSON.parse(String(s.checklist_json)),
+      status: derivedMaintStatus,
+    };
+  });
 
   res.json({ warranties, schedules });
 });
@@ -1466,6 +1690,7 @@ app.get('/api/operations/maintenance-warranty', (req, res) => {
 app.post('/api/operations/warranties', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'warranty administration')) return;
 
   const {
     installation_id,
@@ -1543,6 +1768,7 @@ app.post('/api/operations/warranties', (req, res) => {
 app.patch('/api/operations/warranties/:id/claim', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'warranty claim administration')) return;
 
   const war = db
     .prepare('SELECT * FROM warranty_records WHERE id = ? AND tenant_id = ?')
@@ -1588,6 +1814,7 @@ app.patch('/api/operations/warranties/:id/claim', (req, res) => {
 app.post('/api/operations/maintenance', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'preventive maintenance scheduling')) return;
 
   const { installation_id, task_title, interval_days, next_due_at, assigned_role, checklist } = req.body as {
     installation_id: string;
@@ -1628,6 +1855,7 @@ app.post('/api/operations/maintenance', (req, res) => {
 app.patch('/api/operations/maintenance/:id/complete', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'preventive maintenance completion')) return;
 
   const sched = db
     .prepare('SELECT * FROM maintenance_schedules WHERE id = ? AND tenant_id = ?')
@@ -1684,6 +1912,7 @@ const REMOTE_PARAM_BOUNDS: Record<string, { min: number; max: number; unit: stri
 app.get('/api/remote-commands', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'remote inverter commands')) return;
 
   const commands = db
     .prepare(
@@ -1701,6 +1930,7 @@ app.get('/api/remote-commands', (req, res) => {
 app.post('/api/remote-commands', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'remote inverter commands')) return;
 
   const { installation_id, parameter_name, current_value, proposed_value, expected_effect } = req.body as {
     installation_id: string;
@@ -1854,6 +2084,7 @@ app.post('/api/remote-commands/:id/decide', (req, res) => {
 app.get('/api/analytics/fleet', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'fleet analytics')) return;
 
   const report = buildFleetAnalytics(ctx.tenantId);
   res.json(report);
@@ -1861,6 +2092,9 @@ app.get('/api/analytics/fleet', (req, res) => {
 
 // 12. v1.1 Identity, Onboarding, Subscriptions, Webhooks & Origin-Scoped PWA APIs
 registerV1Routes(app);
+
+// 13. Super Admin Platform Management APIs (platform_admin RBAC enforced)
+registerAdminRoutes(app);
 
 // Vite Dev Middleware or Production Static Serving on Port 3000
 async function startServer(): Promise<void> {

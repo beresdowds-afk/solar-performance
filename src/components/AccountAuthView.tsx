@@ -14,6 +14,7 @@ import {
   Send,
 } from 'lucide-react';
 import { apiFetch, setApiSession, setCsrfToken } from '../api';
+import { clearUserLocalState } from '../pwa/offlineDrafts';
 import type { Installation, PlatformUserProfile, UserRole } from '../types';
 
 interface AuthProvidersInfo {
@@ -401,7 +402,8 @@ export const AccountAuthView: React.FC<Props> = ({
       await apiFetch('/api/v1/auth/logout', { method: 'POST' });
       setCsrfToken('');
       setOrgs([]);
-      setNotice('Session revoked and cookies cleared.');
+      await clearUserLocalState();
+      setNotice('Session revoked, cookies cleared, and device-local private state purged.');
       await onAuthChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Logout failed.');

@@ -1,6 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldAlert, Play, CheckCircle2, XCircle, Send, Plus, FileCheck2 } from 'lucide-react';
+import { ShieldAlert, Play, CheckCircle2, XCircle, Send, Plus, FileCheck2, CloudOff, RefreshCw, Trash2 } from 'lucide-react';
 import { apiFetch } from '../api';
+import {
+  generateDraftIdempotencyKey,
+  listOfflineCaseDrafts,
+  removeOfflineCaseDraft,
+  saveOfflineCaseDraft,
+  updateOfflineCaseDraftError,
+  type OfflineCaseDraft,
+} from '../pwa/offlineDrafts';
 import type { CalculationResult, DiagnosticRun, Installation, SupportCase, Tenant } from '../types';
 
 interface CaseDetailPayload {
@@ -57,13 +65,16 @@ export const LyraDiagnosticView: React.FC<Props> = ({
   const [draftEdit, setDraftEdit] = useState('');
   const [approvingDraft, setApprovingDraft] = useState(false);
 
-  // New Case Modal
+  // New Case Modal & Offline Draft Queue (PWA-009)
   const [showNewCase, setShowNewCase] = useState(false);
   const [newCaseInstId, setNewCaseInstId] = useState(preselectedInstallationId || installations[0]?.id || '');
   const [newCaseChannel, setNewCaseChannel] = useState<'web' | 'whatsapp'>('web');
   const [newCaseTitle, setNewCaseTitle] = useState('');
   const [newCaseSymptom, setNewCaseSymptom] = useState('');
   const [creatingCase, setCreatingCase] = useState(false);
+  const [offlineDrafts, setOfflineDrafts] = useState<OfflineCaseDraft[]>(() => listOfflineCaseDrafts());
+  const [syncingDrafts, setSyncingDrafts] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const loadCases = async (preferredId?: string) => {
     setLoading(true);
@@ -170,15 +181,91 @@ export const LyraDiagnosticView: React.FC<Props> = ({
     }
   };
 
+  const syncOfflineDrafts = async () => {
+    const queued = listOfflineCaseDrafts();
+    if (queued.length === 0 || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    setSyncingDrafts(true);
+    setError(null);
+    let syncedCount = 0;
+    let lastCaseId: string | undefined;
+
+    for (const draft of queued) {
+      try {
+        const res = await apiFetch<{ id: string; idempotent?: boolean }>('/api/cases', {
+          method: 'POST',
+          headers: { 'Idempotency-Key': draft.idempotencyKey },
+          body: JSON.stringify({
+            installation_id: draft.installation_id,
+            channel: draft.channel,
+            title: draft.title,
+            symptom_description: draft.symptom_description,
+            run_lyra_immediately: true,
+          }),
+        });
+        setOfflineDrafts(removeOfflineCaseDraft(draft.idempotencyKey));
+        syncedCount += 1;
+        lastCaseId = res.id;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Sync failed';
+        setOfflineDrafts(updateOfflineCaseDraftError(draft.idempotencyKey, msg));
+      }
+    }
+
+    if (syncedCount > 0) {
+      setSyncNotice(`Synced ${syncedCount} offline case draft${syncedCount === 1 ? '' : 's'} idempotently.`);
+      await loadCases(lastCaseId);
+    }
+    setSyncingDrafts(false);
+  };
+
+  useEffect(() => {
+    const onOnline = () => {
+      void syncOfflineDrafts();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, []);
+
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreatingCase(true);
     setError(null);
+    setSyncNotice(null);
+
+    const idempotencyKey = generateDraftIdempotencyKey();
+    const selectedInst = installations.find((inst) => inst.id === newCaseInstId);
+
+    const queueLocally = () => {
+      const next = saveOfflineCaseDraft({
+        idempotencyKey,
+        installation_id: newCaseInstId,
+        installation_name: selectedInst?.site_name || newCaseInstId,
+        channel: newCaseChannel,
+        title: newCaseTitle.trim(),
+        symptom_description: newCaseSymptom.trim(),
+        savedAt: new Date().toISOString(),
+      });
+      setOfflineDrafts(next);
+      setShowNewCase(false);
+      setNewCaseTitle('');
+      setNewCaseSymptom('');
+      setSyncNotice(
+        'Device is offline. Support case draft saved locally and queued for idempotent sync upon reconnection.'
+      );
+    };
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      queueLocally();
+      setCreatingCase(false);
+      return;
+    }
+
     try {
       const res = await apiFetch<{ id: string; diagnostic?: { workOrderCreated?: string | null }; diagnosticError?: string }>(
         '/api/cases',
         {
           method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
           body: JSON.stringify({
             installation_id: newCaseInstId,
             channel: newCaseChannel,
@@ -199,7 +286,14 @@ export const LyraDiagnosticView: React.FC<Props> = ({
       }
       await loadCases(res.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create case.');
+      const isNetworkErr =
+        err instanceof TypeError ||
+        (err instanceof Error && /failed to fetch|networkerror|load failed/i.test(err.message));
+      if (isNetworkErr) {
+        queueLocally();
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to create case.');
+      }
     } finally {
       setCreatingCase(false);
     }
@@ -215,6 +309,61 @@ export const LyraDiagnosticView: React.FC<Props> = ({
           <button type="button" onClick={() => setError(null)} className="text-red-700 font-medium underline">
             Dismiss
           </button>
+        </div>
+      )}
+
+      {syncNotice && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3 text-xs text-emerald-800 flex items-center justify-between gap-4">
+          <span>{syncNotice}</span>
+          <button type="button" onClick={() => setSyncNotice(null)} className="text-emerald-700 font-medium underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {offlineDrafts.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-amber-900">
+              <CloudOff className="w-4 h-4 shrink-0" />
+              <span className="font-semibold">
+                {offlineDrafts.length} Offline Support Case Draft{offlineDrafts.length === 1 ? '' : 's'} Queued for Idempotent Sync
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={syncOfflineDrafts}
+              disabled={syncingDrafts}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded hover:bg-slate-800 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingDrafts ? 'animate-spin' : ''}`} />
+              {syncingDrafts ? 'Syncing...' : 'Sync Queued Drafts'}
+            </button>
+          </div>
+          <div className="space-y-2">
+            {offlineDrafts.map((d) => (
+              <div
+                key={d.idempotencyKey}
+                className="bg-white border border-amber-200 rounded px-3 py-2 flex items-center justify-between gap-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-900 truncate">{d.title}</div>
+                  <div className="text-slate-500 font-mono text-[11px]">
+                    {d.installation_name} · {d.idempotencyKey}
+                  </div>
+                  {d.syncError && <div className="text-red-700 mt-0.5">{d.syncError}</div>}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOfflineDrafts(removeOfflineCaseDraft(d.idempotencyKey))}
+                  className="text-slate-500 hover:text-red-700 p-1"
+                  title="Discard draft"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

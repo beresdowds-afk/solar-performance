@@ -4,7 +4,10 @@ import { db, recordAuditEvent } from './db.ts';
 import {
   createPkcePair,
   createUserSession,
+  decryptMfaSecret,
+  encryptMfaSecret,
   ensureUserRoleCompatibility,
+  generateTotpSecret,
   getUserProfileSummary,
   hashPassword,
   isRateLimitedChallenge,
@@ -15,9 +18,11 @@ import {
   redeemVerificationChallenge,
   registerAccountFromRegistration,
   resolveCookieSession,
+  rotateUserSession,
   sha256Hex,
   validatePasswordStrength,
   verifyPassword,
+  verifyTotpCode,
 } from './identity.ts';
 import { buildDynamicManifest, encryptSensitivePushField, resolvePwaConfigForHost } from './pwa.ts';
 import {
@@ -39,21 +44,111 @@ function recordSandboxDelivery(destination: string, channel: string, code: strin
   }
 }
 
+// Sliding-window rate limiter for auth, OTP, invitation, and checkout endpoints (SEC-004)
+const rateBuckets = new Map<string, number[]>();
+function checkRateLimit(bucketKey: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const timestamps = (rateBuckets.get(bucketKey) || []).filter((t) => t > cutoff);
+  if (timestamps.length >= maxRequests) {
+    rateBuckets.set(bucketKey, timestamps);
+    return true;
+  }
+  timestamps.push(now);
+  rateBuckets.set(bucketKey, timestamps);
+  return false;
+}
+
+function getClientIp(req: express.Request): string {
+  const fwd = req.header('x-forwarded-for');
+  if (fwd) return fwd.split(',')[0].trim();
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
 function setSessionCookie(res: express.Response, req: express.Request, rawToken: string) {
   const isHttps = req.secure || req.header('x-forwarded-proto') === 'https';
   const parts = [
     `sp_session=${encodeURIComponent(rawToken)}`,
     'HttpOnly',
     'Path=/',
-    'SameSite=Lax',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${7 * 86400}`,
   ];
-  if (isHttps) parts.push('Secure');
+  if (isHttps) {
+    parts.push('Secure', 'Partitioned');
+  }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-function clearSessionCookie(res: express.Response) {
-  res.setHeader('Set-Cookie', 'sp_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0');
+function clearSessionCookie(res: express.Response, req?: express.Request) {
+  const isHttps = Boolean(req && (req.secure || req.header('x-forwarded-proto') === 'https'));
+  const parts = [
+    'sp_session=',
+    'HttpOnly',
+    'Path=/',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isHttps) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function verifySubscriptionOwnership(
+  sub: { id: string; scope_type: string; scope_id: string },
+  userId: string,
+  requireAdminRoleForOrg: boolean
+): boolean {
+  if (sub.scope_type === 'CUSTOMER') {
+    return sub.scope_id === userId;
+  }
+  const membership = db
+    .prepare(
+      `SELECT role_key FROM organisation_memberships
+       WHERE organisation_id = ? AND user_id = ? AND status = 'ACTIVE'`
+    )
+    .get(sub.scope_id, userId) as { role_key: string } | undefined;
+  if (!membership) {
+    const platformAdmin = db
+      .prepare(
+        `SELECT id FROM organisation_memberships
+         WHERE user_id = ? AND role_key = 'platform_admin' AND status = 'ACTIVE' LIMIT 1`
+      )
+      .get(userId);
+    return Boolean(platformAdmin);
+  }
+  if (!requireAdminRoleForOrg) return true;
+  return ['installer_principal', 'platform_admin'].includes(membership.role_key);
+}
+
+function requireOrgMembership(
+  orgId: string,
+  userId: string,
+  allowedRoles?: UserRole[]
+): { role_key: UserRole } | null {
+  const membership = db
+    .prepare(
+      `SELECT role_key FROM organisation_memberships
+       WHERE organisation_id = ? AND user_id = ? AND status = 'ACTIVE'`
+    )
+    .get(orgId, userId) as { role_key: UserRole } | undefined;
+  if (membership) {
+    if (!allowedRoles || allowedRoles.includes(membership.role_key)) {
+      return membership;
+    }
+    return null;
+  }
+  const platformAdmin = db
+    .prepare(
+      `SELECT role_key FROM organisation_memberships
+       WHERE user_id = ? AND role_key = 'platform_admin' AND status = 'ACTIVE' LIMIT 1`
+    )
+    .get(userId) as { role_key: UserRole } | undefined;
+  if (platformAdmin && (!allowedRoles || allowedRoles.includes('platform_admin'))) {
+    return platformAdmin;
+  }
+  return null;
 }
 
 function requireV1Session(req: express.Request, res: express.Response, options?: { skipCsrf?: boolean }) {
@@ -118,6 +213,10 @@ export function registerV1Routes(app: express.Express): void {
 
   // 1. Self-Registration (Email+Password or Phone OTP)
   app.post('/api/v1/auth/register', (req, res) => {
+    if (checkRateLimit(`reg:${getClientIp(req)}`, 20, 15 * 60 * 1000)) {
+      res.status(429).json({ error: { code: 'RATE_LIMITED', message: 'Too many registration attempts. Please try again later.' } });
+      return;
+    }
     try {
       const { display_name, purpose, method, email, phone, password, country_code, timezone, locale, accepted_terms } =
         req.body as {
@@ -241,6 +340,13 @@ export function registerV1Routes(app: express.Express): void {
     };
 
     const normEmail = normalizeEmail(email || '');
+    if (checkRateLimit(`login:${getClientIp(req)}:${normEmail}`, 15, 15 * 60 * 1000)) {
+      res.status(429).json({
+        error: { code: 'RATE_LIMITED', message: 'Too many sign-in attempts. Wait 15 minutes before retrying.' },
+      });
+      return;
+    }
+
     const ident = db
       .prepare(
         `SELECT ui.*, pu.status as user_status
@@ -255,6 +361,16 @@ export function registerV1Routes(app: express.Express): void {
     if (!ident || !ident.password_hash || !verifyPassword(password || '', ident.password_hash)) {
       res.status(401).json({
         error: { code: 'INVALID_CREDENTIALS', message: 'Invalid email or password.' },
+      });
+      return;
+    }
+
+    if (['SUSPENDED', 'LOCKED', 'DEACTIVATED'].includes(ident.user_status)) {
+      res.status(403).json({
+        error: {
+          code: 'ACCOUNT_LOCKED_OR_SUSPENDED',
+          message: 'This account is suspended or locked. Contact platform support.',
+        },
       });
       return;
     }
@@ -364,6 +480,16 @@ export function registerV1Routes(app: express.Express): void {
     const redeemed = redeemVerificationChallenge({ channel: 'phone_otp', destination: normPhone, code: code || '' });
     if (!redeemed.ok) {
       res.status(400).json({ error: { code: 'INVALID_OTP', message: redeemed.error } });
+      return;
+    }
+
+    const userRow = db.prepare('SELECT status FROM platform_users WHERE id = ?').get(redeemed.userId) as
+      | { status: string }
+      | undefined;
+    if (!userRow || ['SUSPENDED', 'LOCKED', 'DEACTIVATED'].includes(userRow.status)) {
+      res.status(403).json({
+        error: { code: 'ACCOUNT_LOCKED_OR_SUSPENDED', message: 'This account is suspended or locked.' },
+      });
       return;
     }
 
@@ -726,20 +852,130 @@ export function registerV1Routes(app: express.Express): void {
     res.json({ data: { ok: true, message: 'Password updated and prior sessions revoked. Please sign in.' } });
   });
 
-  // 9. Session Inspection & Logout (PWA-007)
+  // 9. Session Inspection, MFA (ID-008) & Logout (PWA-007)
   app.get('/api/v1/auth/me', (req, res) => {
     const sess = resolveCookieSession(req);
     if (!sess) {
       res.json({ data: { authenticated: false, profile: null } });
       return;
     }
+    const mfaMethod = db
+      .prepare(`SELECT status, method, enrolled_at FROM user_mfa_methods WHERE user_id = ? AND status = 'ENABLED' LIMIT 1`)
+      .get(sess.user.id) as { status: string; method: string; enrolled_at: string } | undefined;
+
     res.json({
       data: {
         authenticated: true,
         session_id: sess.sessionId,
         device_id: sess.deviceId,
         active_org_id: sess.activeOrgId,
+        mfa_verified: sess.mfaVerified,
+        mfa_status: mfaMethod ? 'ENABLED' : 'DISABLED',
         profile: getUserProfileSummary(sess.user.id),
+      },
+    });
+  });
+
+  app.post('/api/v1/auth/mfa/enroll', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+
+    const secret = generateTotpSecret();
+    const recoveryCodes = Array.from({ length: 6 }, () => crypto.randomBytes(4).toString('hex').toUpperCase());
+    const recoveryHashes = recoveryCodes.map((c) => sha256Hex(c));
+    const mfaId = `mfa_${crypto.randomUUID().slice(0, 10)}`;
+    const now = new Date().toISOString();
+
+    db.prepare(`DELETE FROM user_mfa_methods WHERE user_id = ? AND status = 'ENROLMENT_PENDING'`).run(sess.user.id);
+    db.prepare(
+      `INSERT INTO user_mfa_methods (id, user_id, method, secret_encrypted, recovery_codes_hash_json, status, created_at)
+       VALUES (?, ?, 'totp', ?, ?, 'ENROLMENT_PENDING', ?)`
+    ).run(mfaId, sess.user.id, encryptMfaSecret(secret), JSON.stringify(recoveryHashes), now);
+
+    const otpauthUri = `otpauth://totp/SolarPerformanceIntelligence:${encodeURIComponent(
+      sess.user.display_name
+    )}?secret=${secret}&issuer=SolarPerformanceIntelligence`;
+
+    res.status(201).json({
+      data: {
+        mfa_id: mfaId,
+        method: 'totp',
+        secret_base32: secret,
+        otpauth_uri: otpauthUri,
+        recovery_codes: recoveryCodes,
+        status: 'ENROLMENT_PENDING',
+      },
+    });
+  });
+
+  app.post('/api/v1/auth/mfa/verify', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+
+    const { code } = req.body as { code?: string };
+    const cleanCode = String(code || '').trim();
+    if (!cleanCode) {
+      res.status(400).json({ error: { code: 'MFA_CODE_REQUIRED', message: 'Enter a 6-digit TOTP code or recovery code.' } });
+      return;
+    }
+
+    const mfaRow = db
+      .prepare(`SELECT * FROM user_mfa_methods WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(sess.user.id) as
+      | { id: string; secret_encrypted: string; recovery_codes_hash_json: string; status: string }
+      | undefined;
+
+    if (!mfaRow) {
+      res.status(404).json({ error: { code: 'MFA_NOT_ENROLLED', message: 'No MFA method enrolled for this account.' } });
+      return;
+    }
+
+    let valid = false;
+    const secret = decryptMfaSecret(mfaRow.secret_encrypted);
+    if (verifyTotpCode(secret, cleanCode)) {
+      valid = true;
+    } else {
+      const hashes = JSON.parse(mfaRow.recovery_codes_hash_json || '[]') as string[];
+      const submittedHash = sha256Hex(cleanCode.toUpperCase());
+      const idx = hashes.indexOf(submittedHash);
+      if (idx !== -1) {
+        valid = true;
+        hashes.splice(idx, 1);
+        db.prepare('UPDATE user_mfa_methods SET recovery_codes_hash_json = ? WHERE id = ?').run(
+          JSON.stringify(hashes),
+          mfaRow.id
+        );
+      }
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: { code: 'MFA_CODE_INVALID', message: 'Invalid TOTP or recovery code.' } });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE user_mfa_methods SET status = 'ENABLED', enrolled_at = COALESCE(enrolled_at, ?), last_used_at = ? WHERE id = ?`
+    ).run(now, now, mfaRow.id);
+
+    // Rotate session identifier upon MFA elevation (Section 3.3)
+    const rotated = rotateUserSession(sess.sessionId, true);
+    setSessionCookie(res, req, rotated.rawSessionToken);
+
+    logIdentityAudit({
+      userId: sess.user.id,
+      action: 'MFA_VERIFIED_AND_SESSION_ROTATED',
+      resourceType: 'user_mfa_method',
+      resourceId: mfaRow.id,
+      details: { method: 'totp' },
+    });
+
+    res.json({
+      data: {
+        mfa_verified: true,
+        status: 'ENABLED',
+        csrf_token: rotated.rawCsrfToken,
+        session_token: rotated.rawSessionToken,
       },
     });
   });
@@ -757,7 +993,7 @@ export function registerV1Routes(app: express.Express): void {
         details: {},
       });
     }
-    clearSessionCookie(res);
+    clearSessionCookie(res, req);
     res.json({ data: { ok: true } });
   });
 
@@ -856,6 +1092,77 @@ export function registerV1Routes(app: express.Express): void {
         trial: provisioned.trial,
       },
     });
+  });
+
+  app.get('/api/v1/organisations/:orgId', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    const mem = requireOrgMembership(req.params.orgId, sess.user.id);
+    if (!mem) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Active membership in this organisation is required.' } });
+      return;
+    }
+    const profile = db.prepare('SELECT * FROM organisation_profiles WHERE organisation_id = ?').get(req.params.orgId);
+    const tenant = db.prepare('SELECT id, name, slug, primary_region, shadow_mode, autonomy_max_level, support_email, support_phone FROM tenants WHERE id = ?').get(req.params.orgId);
+    if (!profile && !tenant) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Organisation not found.' } });
+      return;
+    }
+    res.json({ data: { organisation: tenant, profile, role_key: mem.role_key } });
+  });
+
+  app.patch('/api/v1/organisations/:orgId', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    const mem = requireOrgMembership(req.params.orgId, sess.user.id, ['installer_principal', 'platform_admin']);
+    if (!mem) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Organisation owner or admin role required.' } });
+      return;
+    }
+    const { display_name, service_regions, support_email, support_phone, timezone, currency } = req.body as {
+      display_name?: string;
+      service_regions?: string;
+      support_email?: string;
+      support_phone?: string;
+      timezone?: string;
+      currency?: string;
+    };
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE organisation_profiles
+       SET display_name = COALESCE(?, display_name),
+           service_regions = COALESCE(?, service_regions),
+           support_email = COALESCE(?, support_email),
+           support_phone = COALESCE(?, support_phone),
+           timezone = COALESCE(?, timezone),
+           currency = COALESCE(?, currency),
+           updated_at = ?
+       WHERE organisation_id = ?`
+    ).run(
+      display_name?.trim() || null,
+      service_regions?.trim() || null,
+      support_email?.trim() || null,
+      support_phone?.trim() || null,
+      timezone?.trim() || null,
+      currency?.trim() || null,
+      now,
+      req.params.orgId
+    );
+    if (display_name?.trim() || support_email?.trim() || support_phone?.trim()) {
+      db.prepare(
+        `UPDATE tenants SET name = COALESCE(?, name), support_email = COALESCE(?, support_email), support_phone = COALESCE(?, support_phone) WHERE id = ?`
+      ).run(display_name?.trim() || null, support_email?.trim() || null, support_phone?.trim() || null, req.params.orgId);
+    }
+    logIdentityAudit({
+      orgId: req.params.orgId,
+      userId: sess.user.id,
+      role: mem.role_key,
+      action: 'ORGANISATION_PROFILE_UPDATED',
+      resourceType: 'organisation',
+      resourceId: req.params.orgId,
+      details: { display_name, service_regions, timezone, currency },
+    });
+    res.json({ data: { ok: true, organisation_id: req.params.orgId } });
   });
 
   app.get('/api/v1/organisations/:orgId/provisioning', (req, res) => {
@@ -1037,6 +1344,33 @@ export function registerV1Routes(app: express.Express): void {
     res.json({ data: { accepted: true, organisation_id: inv.organisation_id, role_key: inv.role_key } });
   });
 
+  app.delete('/api/v1/organisations/:orgId/invitations/:invId', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    const mem = requireOrgMembership(req.params.orgId, sess.user.id, ['installer_principal', 'platform_admin']);
+    if (!mem) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Organisation owner or admin role required.' } });
+      return;
+    }
+    const result = db
+      .prepare(`UPDATE organisation_invitations SET status = 'REVOKED' WHERE id = ? AND organisation_id = ? AND status = 'PENDING'`)
+      .run(req.params.invId, req.params.orgId);
+    if (result.changes === 0) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Pending invitation not found.' } });
+      return;
+    }
+    logIdentityAudit({
+      orgId: req.params.orgId,
+      userId: sess.user.id,
+      role: mem.role_key,
+      action: 'ORGANISATION_INVITATION_REVOKED',
+      resourceType: 'organisation_invitation',
+      resourceId: req.params.invId,
+      details: {},
+    });
+    res.json({ data: { ok: true, status: 'REVOKED' } });
+  });
+
   // 12. Customer Installation Claims & Explicit Access Grants (Section 2.4 / TEN-009)
   app.post('/api/v1/installations/claim', (req, res) => {
     const sess = requireV1Session(req, res);
@@ -1149,7 +1483,53 @@ export function registerV1Routes(app: express.Express): void {
       db.prepare(`UPDATE installation_access_grants SET status = 'REVOKED', revoked_at = ? WHERE id = ?`).run(now, grant.id);
     }
 
+    logIdentityAudit({
+      orgId: grant.organisation_id,
+      userId: sess.user.id,
+      role: membership.role_key as UserRole,
+      action: action === 'approve' ? 'INSTALLATION_GRANT_APPROVED' : 'INSTALLATION_GRANT_REVOKED',
+      resourceType: 'installation_access_grant',
+      resourceId: grant.id,
+      details: { installation_id: req.params.installationId },
+    });
+
     res.json({ data: { ok: true, status: action === 'approve' ? 'ACTIVE' : 'REVOKED' } });
+  });
+
+  app.delete('/api/v1/installations/:installationId/access-grants/:grantId', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+
+    const grant = db
+      .prepare('SELECT id, organisation_id, user_id FROM installation_access_grants WHERE id = ? AND installation_id = ?')
+      .get(req.params.grantId, req.params.installationId) as
+      | { id: string; organisation_id: string; user_id: string }
+      | undefined;
+
+    if (!grant) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Access grant not found.' } });
+      return;
+    }
+
+    const mem = requireOrgMembership(grant.organisation_id, sess.user.id, ['installer_principal', 'platform_admin']);
+    if (!mem && grant.user_id !== sess.user.id) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Not authorised to revoke this access grant.' } });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    db.prepare(`UPDATE installation_access_grants SET status = 'REVOKED', revoked_at = ? WHERE id = ?`).run(now, grant.id);
+    logIdentityAudit({
+      orgId: grant.organisation_id,
+      userId: sess.user.id,
+      role: mem?.role_key || 'customer',
+      action: 'INSTALLATION_GRANT_REVOKED',
+      resourceType: 'installation_access_grant',
+      resourceId: grant.id,
+      details: { installation_id: req.params.installationId, target_user_id: grant.user_id },
+    });
+
+    res.json({ data: { ok: true, status: 'REVOKED' } });
   });
 
   // 13. Plans, Separate Scoped Subscriptions, Checkout, Webhooks & Entitlements (BILL-001..012)
@@ -1179,28 +1559,68 @@ export function registerV1Routes(app: express.Express): void {
 
   app.get('/api/v1/subscriptions/current', (req, res) => {
     const sess = resolveCookieSession(req);
-    const requestedOrgId = String(req.header('x-tenant-id') || sess?.activeOrgId || 'tenant-helios-ng');
-    const targetUserId = sess?.user.id || String(req.header('x-user-id') || 'usr-helios-cust');
+    let requestedOrgId: string | null = null;
+    let targetUserId: string | null = null;
 
-    const orgSub = db
-      .prepare(
-        `SELECT s.*, p.name as plan_name, p.plan_key, p.price_minor, p.currency, p.billing_period, p.features_json
-         FROM subscriptions s
-         JOIN plans p ON p.id = s.plan_id
-         WHERE s.scope_type = 'ORGANISATION' AND s.scope_id = ?
-         ORDER BY s.created_at DESC LIMIT 1`
-      )
-      .get(requestedOrgId) as Record<string, unknown> | undefined;
+    if (sess) {
+      targetUserId = sess.user.id;
+      const candidateOrg = req.header('x-tenant-id') || sess.activeOrgId || null;
+      if (candidateOrg && requireOrgMembership(candidateOrg, sess.user.id)) {
+        requestedOrgId = candidateOrg;
+      } else {
+        const firstMem = db
+          .prepare(`SELECT organisation_id FROM organisation_memberships WHERE user_id = ? AND status = 'ACTIVE' LIMIT 1`)
+          .get(sess.user.id) as { organisation_id: string } | undefined;
+        requestedOrgId = firstMem?.organisation_id || null;
+      }
+    } else {
+      // Workspace persona preview fallback (verified against tenant_users membership)
+      const headerOrg = String(req.header('x-tenant-id') || 'tenant-helios-ng');
+      const headerUser = String(req.header('x-user-id') || '');
+      if (headerUser) {
+        const tu = db.prepare('SELECT id, tenant_id, role FROM tenant_users WHERE id = ? AND active = 1').get(headerUser) as
+          | { id: string; tenant_id: string; role: UserRole }
+          | undefined;
+        if (!tu) {
+          res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Invalid workspace actor.' } });
+          return;
+        }
+        const canAccessOrg = tu.tenant_id === headerOrg || ['platform_admin', 'knowledge_curator'].includes(tu.role);
+        if (!canAccessOrg) {
+          res.status(403).json({ error: { code: 'FORBIDDEN_TENANT_SCOPE', message: 'Cross-tenant subscription access denied.' } });
+          return;
+        }
+        requestedOrgId = tu.role === 'customer' ? null : headerOrg;
+        targetUserId = tu.id;
+      } else {
+        requestedOrgId = 'tenant-helios-ng';
+        targetUserId = 'usr-helios-cust';
+      }
+    }
 
-    const custSub = db
-      .prepare(
-        `SELECT s.*, p.name as plan_name, p.plan_key, p.price_minor, p.currency, p.billing_period, p.features_json
-         FROM subscriptions s
-         JOIN plans p ON p.id = s.plan_id
-         WHERE s.scope_type = 'CUSTOMER' AND s.scope_id = ?
-         ORDER BY s.created_at DESC LIMIT 1`
-      )
-      .get(targetUserId) as Record<string, unknown> | undefined;
+    const orgSub = requestedOrgId
+      ? (db
+          .prepare(
+            `SELECT s.*, p.name as plan_name, p.plan_key, p.price_minor, p.currency, p.billing_period, p.features_json
+             FROM subscriptions s
+             JOIN plans p ON p.id = s.plan_id
+             WHERE s.scope_type = 'ORGANISATION' AND s.scope_id = ?
+             ORDER BY s.created_at DESC LIMIT 1`
+          )
+          .get(requestedOrgId) as Record<string, unknown> | undefined)
+      : undefined;
+
+    const custSub = targetUserId
+      ? (db
+          .prepare(
+            `SELECT s.*, p.name as plan_name, p.plan_key, p.price_minor, p.currency, p.billing_period, p.features_json
+             FROM subscriptions s
+             JOIN plans p ON p.id = s.plan_id
+             WHERE s.scope_type = 'CUSTOMER' AND s.scope_id = ?
+             ORDER BY s.created_at DESC LIMIT 1`
+          )
+          .get(targetUserId) as Record<string, unknown> | undefined)
+      : undefined;
 
     const subIds = [orgSub?.id, custSub?.id].filter(Boolean) as string[];
     const invoices = subIds.length
@@ -1209,9 +1629,23 @@ export function registerV1Routes(app: express.Express): void {
           .all(...subIds)
       : [];
 
-    const billingEvents = db
-      .prepare('SELECT id, provider, provider_event_id, event_type, signature_verified, received_at, processing_status FROM billing_events ORDER BY received_at DESC LIMIT 12')
-      .all();
+    // Filter billing_events strictly to caller's authorized subscriptions (no cross-tenant leakage!)
+    const allRecentEvents = db
+      .prepare('SELECT id, provider, provider_event_id, event_type, signature_verified, received_at, processing_status, payload_redacted FROM billing_events ORDER BY received_at DESC LIMIT 40')
+      .all() as Array<Record<string, unknown>>;
+
+    const subIdSet = new Set(subIds);
+    const scopedBillingEvents = allRecentEvents
+      .filter((ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.payload_redacted || '{}')) as { subscription_id?: string };
+          return parsed.subscription_id && subIdSet.has(parsed.subscription_id);
+        } catch {
+          return false;
+        }
+      })
+      .slice(0, 12)
+      .map(({ payload_redacted: _ignored, ...safe }) => safe);
 
     res.json({
       data: {
@@ -1222,14 +1656,97 @@ export function registerV1Routes(app: express.Express): void {
           ? { ...custSub, cancel_at_period_end: Boolean(custSub.cancel_at_period_end), features: JSON.parse(String(custSub.features_json)) }
           : null,
         invoices,
-        billing_events: billingEvents,
+        billing_events: scopedBillingEvents,
       },
     });
+  });
+
+  app.get('/api/v1/subscriptions/:id', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    const sub = db
+      .prepare(
+        `SELECT s.*, p.name as plan_name, p.plan_key, p.price_minor, p.currency, p.billing_period, p.features_json
+         FROM subscriptions s JOIN plans p ON p.id = s.plan_id WHERE s.id = ?`
+      )
+      .get(req.params.id) as { id: string; scope_type: string; scope_id: string; cancel_at_period_end: number; features_json: string } | undefined;
+
+    if (!sub) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Subscription not found.' } });
+      return;
+    }
+    if (!verifySubscriptionOwnership(sub, sess.user.id, false)) {
+      res.status(403).json({ error: { code: 'FORBIDDEN_SCOPE', message: 'Not authorised to view this subscription.' } });
+      return;
+    }
+    res.json({
+      data: {
+        ...sub,
+        cancel_at_period_end: Boolean(sub.cancel_at_period_end),
+        features: JSON.parse(sub.features_json || '[]'),
+      },
+    });
+  });
+
+  app.get('/api/v1/subscriptions/:id/invoices', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    const sub = db.prepare('SELECT id, scope_type, scope_id FROM subscriptions WHERE id = ?').get(req.params.id) as
+      | { id: string; scope_type: string; scope_id: string }
+      | undefined;
+    if (!sub) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Subscription not found.' } });
+      return;
+    }
+    if (!verifySubscriptionOwnership(sub, sess.user.id, false)) {
+      res.status(403).json({ error: { code: 'FORBIDDEN_SCOPE', message: 'Not authorised to view invoices for this subscription.' } });
+      return;
+    }
+    const invoices = db.prepare('SELECT * FROM invoices WHERE subscription_id = ? ORDER BY due_at DESC').all(sub.id);
+    res.json({ data: { invoices } });
+  });
+
+  app.post('/api/v1/subscriptions/:id/change-plan', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    const sub = db
+      .prepare('SELECT id, scope_type, scope_id, plan_id, status FROM subscriptions WHERE id = ?')
+      .get(req.params.id) as { id: string; scope_type: string; scope_id: string; plan_id: string; status: string } | undefined;
+    if (!sub) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Subscription not found.' } });
+      return;
+    }
+    if (!verifySubscriptionOwnership(sub, sess.user.id, true)) {
+      res.status(403).json({ error: { code: 'FORBIDDEN_SCOPE', message: 'Authorised subscriber owner required to change plan.' } });
+      return;
+    }
+    const { plan_id } = req.body as { plan_id?: string };
+    const nextPlan = db
+      .prepare('SELECT id, name, price_minor, currency FROM plans WHERE id = ? AND scope_type = ? AND active = 1')
+      .get(plan_id || '', sub.scope_type) as { id: string; name: string; price_minor: number; currency: string } | undefined;
+    if (!nextPlan) {
+      res.status(400).json({ error: { code: 'INVALID_PLAN_SCOPE', message: 'Target plan must be active and match subscription scope.' } });
+      return;
+    }
+    db.prepare('UPDATE subscriptions SET plan_id = ? WHERE id = ?').run(nextPlan.id, sub.id);
+    logIdentityAudit({
+      orgId: sub.scope_type === 'ORGANISATION' ? sub.scope_id : null,
+      userId: sess.user.id,
+      action: 'SUBSCRIPTION_PLAN_CHANGED',
+      resourceType: 'subscription',
+      resourceId: sub.id,
+      details: { previous_plan_id: sub.plan_id, next_plan_id: nextPlan.id, proration_policy: 'next_cycle_server_calculated' },
+    });
+    res.json({ data: { ok: true, subscription_id: sub.id, plan_id: nextPlan.id, plan_name: nextPlan.name } });
   });
 
   app.post('/api/v1/subscriptions/checkout', (req, res) => {
     const sess = requireV1Session(req, res);
     if (!sess) return;
+    if (checkRateLimit(`chk:${sess.user.id}`, 15, 15 * 60 * 1000)) {
+      res.status(429).json({ error: { code: 'RATE_LIMITED', message: 'Too many checkout attempts. Try again shortly.' } });
+      return;
+    }
 
     const { scope_type, scope_id, plan_id } = req.body as {
       scope_type: SubscriptionScopeType;
@@ -1381,6 +1898,18 @@ export function registerV1Routes(app: express.Express): void {
       event_type?: 'payment.succeeded' | 'payment.failed';
     };
 
+    const targetSub = db.prepare('SELECT id, scope_type, scope_id FROM subscriptions WHERE id = ?').get(subscription_id) as
+      | { id: string; scope_type: string; scope_id: string }
+      | undefined;
+    if (!targetSub) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Subscription not found.' } });
+      return;
+    }
+    if (!verifySubscriptionOwnership(targetSub, sess.user.id, true)) {
+      res.status(403).json({ error: { code: 'FORBIDDEN_SCOPE', message: 'Not authorised to settle this subscription.' } });
+      return;
+    }
+
     const payload = {
       provider_event_id: `evt_sandbox_${crypto.randomUUID().slice(0, 10)}`,
       event_type: event_type || 'payment.succeeded',
@@ -1410,8 +1939,33 @@ export function registerV1Routes(app: express.Express): void {
   app.post('/api/v1/subscriptions/:id/cancel', (req, res) => {
     const sess = requireV1Session(req, res);
     if (!sess) return;
-    db.prepare(`UPDATE subscriptions SET cancel_at_period_end = 1, status = 'CANCEL_AT_PERIOD_END' WHERE id = ?`).run(req.params.id);
-    res.json({ data: { ok: true, status: 'CANCEL_AT_PERIOD_END' } });
+    const sub = db
+      .prepare('SELECT id, scope_type, scope_id, current_period_end FROM subscriptions WHERE id = ?')
+      .get(req.params.id) as
+      | { id: string; scope_type: string; scope_id: string; current_period_end: string }
+      | undefined;
+
+    if (!sub) {
+      res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Subscription not found.' } });
+      return;
+    }
+    if (!verifySubscriptionOwnership(sub, sess.user.id, true)) {
+      res.status(403).json({
+        error: { code: 'FORBIDDEN_SCOPE', message: 'Only the subscriber owner or organisation principal can cancel renewal.' },
+      });
+      return;
+    }
+
+    db.prepare(`UPDATE subscriptions SET cancel_at_period_end = 1, status = 'CANCEL_AT_PERIOD_END' WHERE id = ?`).run(sub.id);
+    logIdentityAudit({
+      orgId: sub.scope_type === 'ORGANISATION' ? sub.scope_id : null,
+      userId: sess.user.id,
+      action: 'SUBSCRIPTION_CANCEL_AT_PERIOD_END',
+      resourceType: 'subscription',
+      resourceId: sub.id,
+      details: { effective_at: sub.current_period_end },
+    });
+    res.json({ data: { ok: true, status: 'CANCEL_AT_PERIOD_END', effective_at: sub.current_period_end } });
   });
 
   app.get('/api/v1/entitlements/current', (req, res) => {
@@ -1419,14 +1973,68 @@ export function registerV1Routes(app: express.Express): void {
     const scopeType = (String(req.query.scope || 'ORGANISATION').toUpperCase() === 'CUSTOMER'
       ? 'CUSTOMER'
       : 'ORGANISATION') as SubscriptionScopeType;
-    const scopeId =
-      scopeType === 'CUSTOMER'
-        ? sess?.user.id || String(req.header('x-user-id') || 'usr-helios-cust')
-        : sess?.activeOrgId || String(req.header('x-tenant-id') || 'tenant-helios-ng');
-    const feature = String(req.query.feature || (scopeType === 'CUSTOMER' ? 'customer_lyra' : 'advanced_telemetry'));
+    let scopeId = '';
 
+    if (sess) {
+      if (scopeType === 'CUSTOMER') {
+        scopeId = sess.user.id;
+      } else {
+        const candidateOrg = req.header('x-tenant-id') || sess.activeOrgId || '';
+        if (!candidateOrg || !requireOrgMembership(candidateOrg, sess.user.id)) {
+          res.status(403).json({ error: { code: 'FORBIDDEN_SCOPE', message: 'Organisation membership required to check org entitlements.' } });
+          return;
+        }
+        scopeId = candidateOrg;
+      }
+    } else {
+      const headerOrg = String(req.header('x-tenant-id') || 'tenant-helios-ng');
+      const headerUser = String(req.header('x-user-id') || '');
+      if (headerUser) {
+        const tu = db.prepare('SELECT id, tenant_id, role FROM tenant_users WHERE id = ? AND active = 1').get(headerUser) as
+          | { id: string; tenant_id: string; role: UserRole }
+          | undefined;
+        if (!tu) {
+          res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Invalid workspace actor.' } });
+          return;
+        }
+        if (scopeType === 'ORGANISATION' && tu.tenant_id !== headerOrg && !['platform_admin', 'knowledge_curator'].includes(tu.role)) {
+          res.status(403).json({ error: { code: 'FORBIDDEN_SCOPE', message: 'Cross-tenant entitlement query denied.' } });
+          return;
+        }
+        scopeId = scopeType === 'CUSTOMER' ? tu.id : headerOrg;
+      } else {
+        scopeId = scopeType === 'CUSTOMER' ? 'usr-helios-cust' : 'tenant-helios-ng';
+      }
+    }
+
+    const feature = String(req.query.feature || (scopeType === 'CUSTOMER' ? 'customer_lyra' : 'advanced_telemetry'));
     const decision = evaluateEntitlement({ scopeType, scopeId, featureKey: feature });
     res.json({ data: decision });
+  });
+
+  app.get('/api/v1/usage/current', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    const scopeType = (String(req.query.scope || 'ORGANISATION').toUpperCase() === 'CUSTOMER'
+      ? 'CUSTOMER'
+      : 'ORGANISATION') as SubscriptionScopeType;
+    const scopeId =
+      scopeType === 'CUSTOMER' ? sess.user.id : String(req.header('x-tenant-id') || sess.activeOrgId || '');
+
+    if (scopeType === 'ORGANISATION' && (!scopeId || !requireOrgMembership(scopeId, sess.user.id))) {
+      res.status(403).json({ error: { code: 'FORBIDDEN_SCOPE', message: 'Active organisation membership required.' } });
+      return;
+    }
+
+    const feature = req.query.feature ? String(req.query.feature) : null;
+    const records = feature
+      ? db
+          .prepare('SELECT * FROM usage_records WHERE scope_type = ? AND scope_id = ? AND feature_key = ? ORDER BY period_start DESC LIMIT 50')
+          .all(scopeType, scopeId, feature)
+      : db
+          .prepare('SELECT * FROM usage_records WHERE scope_type = ? AND scope_id = ? ORDER BY period_start DESC LIMIT 50')
+          .all(scopeType, scopeId);
+    res.json({ data: { scope: { type: scopeType, id: scopeId }, records } });
   });
 
   // 14. PWA Branding, Origin Manifest, Custom Domains, Devices & Encrypted Push (PWA-001..012)
@@ -1450,6 +2058,11 @@ export function registerV1Routes(app: express.Express): void {
   app.get('/api/v1/organisations/:orgId/domains', (req, res) => {
     const sess = requireV1Session(req, res);
     if (!sess) return;
+    const mem = requireOrgMembership(req.params.orgId, sess.user.id);
+    if (!mem) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Organisation membership required to view custom domains.' } });
+      return;
+    }
     const domains = db.prepare('SELECT * FROM tenant_domains WHERE organisation_id = ? ORDER BY created_at DESC').all(req.params.orgId);
     const brand = db.prepare('SELECT * FROM tenant_brand_profiles WHERE organisation_id = ?').get(req.params.orgId);
     res.json({ data: { domains, brand } });
@@ -1458,6 +2071,11 @@ export function registerV1Routes(app: express.Express): void {
   app.post('/api/v1/organisations/:orgId/domains', (req, res) => {
     const sess = requireV1Session(req, res);
     if (!sess) return;
+    const mem = requireOrgMembership(req.params.orgId, sess.user.id, ['installer_principal', 'platform_admin']);
+    if (!mem) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Organisation Principal role required to manage custom domains.' } });
+      return;
+    }
 
     const entitlement = evaluateEntitlement({
       scopeType: 'ORGANISATION',
@@ -1489,6 +2107,16 @@ export function registerV1Routes(app: express.Express): void {
        VALUES (?, ?, ?, 'PENDING', ?, 0, ?)`
     ).run(id, req.params.orgId, hostname, verificationToken, now);
 
+    logIdentityAudit({
+      orgId: req.params.orgId,
+      userId: sess.user.id,
+      role: mem.role_key,
+      action: 'CUSTOM_DOMAIN_ADDED',
+      resourceType: 'tenant_domain',
+      resourceId: id,
+      details: { hostname },
+    });
+
     res.status(201).json({
       data: {
         id,
@@ -1503,10 +2131,15 @@ export function registerV1Routes(app: express.Express): void {
   app.post('/api/v1/organisations/:orgId/domains/:domainId/verify', (req, res) => {
     const sess = requireV1Session(req, res);
     if (!sess) return;
+    const mem = requireOrgMembership(req.params.orgId, sess.user.id, ['installer_principal', 'platform_admin']);
+    if (!mem) {
+      res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Organisation Principal role required to verify domains.' } });
+      return;
+    }
 
     const dom = db
       .prepare('SELECT * FROM tenant_domains WHERE id = ? AND organisation_id = ?')
-      .get(req.params.domainId, req.params.orgId) as { id: string; verification_token: string } | undefined;
+      .get(req.params.domainId, req.params.orgId) as { id: string; hostname: string; verification_token: string } | undefined;
 
     if (!dom) {
       res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Domain record not found.' } });
@@ -1514,7 +2147,9 @@ export function registerV1Routes(app: express.Express): void {
     }
 
     const { challenge_token } = req.body as { challenge_token?: string };
-    if (challenge_token !== dom.verification_token) {
+    const submitted = Buffer.from(String(challenge_token || ''));
+    const expected = Buffer.from(dom.verification_token);
+    if (submitted.length !== expected.length || !crypto.timingSafeEqual(submitted, expected)) {
       res.status(400).json({
         error: {
           code: 'DNS_CHALLENGE_MISMATCH',
@@ -1526,6 +2161,15 @@ export function registerV1Routes(app: express.Express): void {
 
     const now = new Date().toISOString();
     db.prepare(`UPDATE tenant_domains SET verification_status = 'VERIFIED', verified_at = ? WHERE id = ?`).run(now, dom.id);
+    logIdentityAudit({
+      orgId: req.params.orgId,
+      userId: sess.user.id,
+      role: mem.role_key,
+      action: 'CUSTOM_DOMAIN_VERIFIED',
+      resourceType: 'tenant_domain',
+      resourceId: dom.id,
+      details: { hostname: dom.hostname },
+    });
     res.json({ data: { ok: true, verification_status: 'VERIFIED' } });
   });
 
@@ -1563,6 +2207,37 @@ export function registerV1Routes(app: express.Express): void {
       .all(sess.user.id);
 
     res.json({ data: { devices, push_subscriptions: pushSubs } });
+  });
+
+  app.post('/api/v1/devices/register', (req, res) => {
+    const sess = requireV1Session(req, res);
+    if (!sess) return;
+    if (checkRateLimit(`devreg:${sess.user.id}`, 10, 15 * 60 * 1000)) {
+      res.status(429).json({ error: { code: 'RATE_LIMITED', message: 'Too many device registration requests.' } });
+      return;
+    }
+    const { device_label, platform, browser, origin } = req.body as {
+      device_label?: string;
+      platform?: string;
+      browser?: string;
+      origin?: string;
+    };
+    const deviceId = `dev_${crypto.randomUUID().slice(0, 10)}`;
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO user_devices (id, user_id, device_label, platform, browser, origin, last_seen_at, trusted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      deviceId,
+      sess.user.id,
+      String(device_label || 'Registered Browser').slice(0, 80),
+      String(platform || 'web').slice(0, 40),
+      String(browser || 'Browser').slice(0, 40),
+      String(origin || `${req.protocol}://${req.get('host')}`).slice(0, 120),
+      now,
+      now
+    );
+    res.status(201).json({ data: { id: deviceId, status: 'ACTIVE', registered_at: now } });
   });
 
   app.post('/api/v1/devices/:id/revoke', (req, res) => {

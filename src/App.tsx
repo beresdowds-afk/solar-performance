@@ -15,6 +15,7 @@ import {
   Home,
   Menu,
   X,
+  ShieldAlert,
 } from 'lucide-react';
 import { apiFetch, setApiSession } from './api';
 import { PerformanceIntelligenceView } from './components/PerformanceIntelligenceView';
@@ -30,6 +31,7 @@ import { AccountAuthView } from './components/AccountAuthView';
 import { BillingEntitlementsView } from './components/BillingEntitlementsView';
 import { PwaDeviceView } from './components/PwaDeviceView';
 import { LandingPageView } from './components/LandingPageView';
+import { SuperAdminView } from './components/SuperAdminView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import type { Installation, PlatformUserProfile, PwaOriginConfig, Tenant, TenantUser } from './types';
@@ -46,7 +48,8 @@ type NavTab =
   | 'governance'
   | 'account'
   | 'billing'
-  | 'pwa';
+  | 'pwa'
+  | 'superadmin';
 
 interface ContextPayload {
   activeTenantId: string;
@@ -158,6 +161,7 @@ export default function App() {
     { id: 'billing', label: 'Billing & Plans', icon: CreditCard },
     { id: 'pwa', label: 'PWA & Devices', icon: Smartphone },
     { id: 'governance', label: 'Workspace & Governance', icon: ShieldCheck },
+    { id: 'superadmin', label: 'Super Admin Portal', icon: ShieldAlert },
   ];
 
   const activeNavTitle = navItems.find((n) => n.id === activeTab)?.label || 'Solar Performance Intelligence';
@@ -413,6 +417,15 @@ export default function App() {
               users={users}
               activeTenant={activeTenant}
               activeUser={activeUser}
+              onSwitchContext={handleSwitchContext}
+              onRefreshContext={bootstrapContext}
+            />
+          )}
+
+          {activeTab === 'superadmin' && (
+            <SuperAdminView
+              activeUser={activeUser}
+              authenticatedProfile={authenticatedProfile}
               onSwitchContext={handleSwitchContext}
               onRefreshContext={bootstrapContext}
             />

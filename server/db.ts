@@ -737,6 +737,66 @@ export function initSchema(): void {
       revoked_at TEXT,
       FOREIGN KEY (user_id) REFERENCES platform_users(id)
     );
+
+    -- v1.1 MFA, Entitlement Overrides, Transactional Outbox & Support Elevation (Sections 8.1, 8.3, 8.4, TEN-010)
+    CREATE TABLE IF NOT EXISTS user_mfa_methods (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      method TEXT NOT NULL,
+      secret_encrypted TEXT NOT NULL,
+      recovery_codes_hash_json TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL DEFAULT 'ENROLMENT_PENDING',
+      enrolled_at TEXT,
+      last_used_at TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES platform_users(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS entitlement_overrides (
+      id TEXT PRIMARY KEY,
+      scope_type TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      feature_key TEXT NOT NULL,
+      enabled INTEGER NOT NULL,
+      limit_value INTEGER,
+      starts_at TEXT NOT NULL,
+      ends_at TEXT,
+      reason TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS outbox_events (
+      id TEXT PRIMARY KEY,
+      aggregate_type TEXT NOT NULL,
+      aggregate_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      correlation_id TEXT,
+      created_at TEXT NOT NULL,
+      published_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS support_elevations (
+      id TEXT PRIMARY KEY,
+      actor_user_id TEXT NOT NULL,
+      target_organisation_id TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      approved_by TEXT NOT NULL,
+      starts_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (target_organisation_id) REFERENCES tenants(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS case_idempotency_keys (
+      idempotency_key TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL,
+      case_id TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 }
 
