@@ -299,11 +299,45 @@ export interface TelemetryRuntimeStatus {
   };
 }
 
+export type ManufacturerId =
+  | 'deye'
+  | 'victron'
+  | 'growatt'
+  | 'must'
+  | 'felicity'
+  | 'solis'
+  | 'srne'
+  | 'huawei'
+  | 'sungrow'
+  | 'luxpower'
+  | 'sako'
+  | 'sunpolo'
+  | 'lithtech'
+  | 'thinkpower';
+
+export type TelemetryAdapterType =
+  | 'deye_cloud'
+  | 'victron_vrm'
+  | 'solis_cloud'
+  | 'growatt_cloud'
+  | 'huawei_fusionsolar'
+  | 'sungrow_isolarcloud'
+  | 'luxpower_gateway'
+  | 'must_modbus'
+  | 'felicity_modbus'
+  | 'srne_modbus'
+  | 'sako_modbus'
+  | 'sunpolo_modbus'
+  | 'lithtech_modbus'
+  | 'thinkpower_modbus'
+  | 'mqtt_gateway'
+  | 'smart_meter';
+
 export interface TelemetryIntegration {
   id: string;
   installation_id: string;
   site_name: string;
-  adapter_type: 'deye_cloud' | 'victron_vrm' | 'mqtt_gateway' | 'smart_meter';
+  adapter_type: TelemetryAdapterType;
   device_serial: string;
   mqtt_topic_acl: string;
   credential_fingerprint: string;
@@ -313,6 +347,193 @@ export interface TelemetryIntegration {
   status: 'connected' | 'stale' | 'error' | 'paused';
   quality_summary: string;
   transport_config?: IntegrationTransportConfig;
+}
+
+export interface AdapterHealthSnapshot {
+  manufacturer_id: ManufacturerId;
+  name?: string;
+  integration_status?: string;
+  control_tier?: string;
+  circuit_state: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+  consecutive_failures: number;
+  circuit_open_until: string | null;
+  polls_succeeded: number;
+  polls_failed: number;
+  rate_limit_hits: number;
+  rate_limited_until: string | null;
+  commands_dispatched: number;
+  commands_verified: number;
+  last_success_at: string | null;
+  last_error: string | null;
+}
+
+export interface ManufacturerSummary {
+  id: ManufacturerId;
+  name: string;
+  primary_adapter_type: TelemetryAdapterType;
+  supported_families: string[];
+  supported_models: Array<{
+    model_number: string;
+    product_family: string;
+    rated_capacity_kw: number;
+    phase_config: '1P' | '3P' | 'split_phase';
+    battery_voltage_v: number | null;
+    max_pv_input_v: number;
+    default_firmware?: string;
+  }>;
+  comm_modules: Array<{
+    hardware_model: string;
+    hardware_type: string;
+    communication_type: string;
+    requires_vendor_pairing_app: boolean;
+    pairing_instructions: string;
+  }>;
+  firmware_notes: string;
+  supported_protocols: string[];
+  cloud_endpoints: {
+    default_base_url: string | null;
+    allowed_host_suffixes: string[];
+    official_cloud_api_available: boolean;
+    docs_reference: string;
+  };
+  auth_methods: string[];
+  telemetry_capabilities: string[];
+  control_capabilities: string[];
+  control_tier:
+    | 'monitoring_only'
+    | 'read_only_local'
+    | 'cloud_control'
+    | 'authorized_local_control'
+    | 'verified_remote_control';
+  integration_status:
+    | 'fully_implemented'
+    | 'partially_implemented'
+    | 'monitoring_only'
+    | 'requires_credentials'
+    | 'requires_hardware'
+    | 'blocked_no_official_api';
+  api_docs_availability: string;
+  onboarding_notes: string;
+  registered_inverters_count: number;
+  adapter_health: AdapterHealthSnapshot | null;
+}
+
+export interface InverterAsset {
+  id: string;
+  tenant_id: string;
+  installation_id: string;
+  site_name?: string;
+  manufacturer_id: ManufacturerId;
+  manufacturer_name?: string;
+  control_tier?: string;
+  integration_status?: string;
+  model_number: string;
+  product_family: string;
+  rated_capacity_kw: number;
+  phase_config: string;
+  battery_voltage_v: number | null;
+  max_pv_input_v: number | null;
+  firmware_version: string | null;
+  hardware_revision: string | null;
+  serial_number: string;
+  device_identifier: string | null;
+  identification_method: string;
+  status: string;
+  created_at: string;
+}
+
+export interface CommHardwareDevice {
+  id: string;
+  tenant_id: string;
+  installation_id: string;
+  site_name?: string;
+  inverter_asset_id: string | null;
+  inverter_model_number?: string | null;
+  inverter_serial_number?: string | null;
+  integration_id: string | null;
+  manufacturer_id: ManufacturerId;
+  hardware_manufacturer: string;
+  hardware_model: string;
+  hardware_type: string;
+  serial_number: string;
+  firmware_version: string | null;
+  communication_type: string;
+  wifi_ssid: string | null;
+  wifi_verified: number;
+  connection_status: string;
+  last_communication_at: string | null;
+  onboarding_stage: string;
+  registered_by_role: string;
+  created_at: string;
+}
+
+export interface VendorCloudAccount {
+  id: string;
+  tenant_id: string;
+  manufacturer_id: ManufacturerId;
+  account_label: string;
+  auth_method: string;
+  cloud_base_url: string;
+  has_credentials: boolean;
+  has_access_token: boolean;
+  has_refresh_token: boolean;
+  token_expires_at: string | null;
+  token_expired: boolean;
+  status: 'active' | 'expired' | 'auth_failed' | 'revoked' | 'reauth_required';
+  last_auth_check_at: string | null;
+  last_error: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NormalizedFaultEvent {
+  id: string;
+  tenant_id: string;
+  installation_id: string;
+  site_name?: string;
+  inverter_asset_id: string | null;
+  integration_id: string | null;
+  manufacturer_id: ManufacturerId;
+  manufacturer_name?: string;
+  manufacturer_fault_code: string;
+  original_description: string;
+  normalized_category: string;
+  interpreted: boolean;
+  severity: 'critical' | 'warning' | 'info';
+  recommended_action: string;
+  first_occurrence: string;
+  last_occurrence: string;
+  occurrence_count: number;
+  current_status: string;
+  resolution_status: string;
+  resolved_by: string | null;
+  resolved_at: string | null;
+}
+
+export interface CommandVerificationRecord {
+  id: string;
+  command_id: string;
+  dispatch_id: string | null;
+  manufacturer_id: string | null;
+  lifecycle_stage: string;
+  verification_status: 'PENDING' | 'VERIFIED_SUCCESS' | 'VERIFIED_MISMATCH' | 'FAILED' | 'INDETERMINATE';
+  parameter_name: string;
+  original_value: string | null;
+  requested_value: string;
+  observed_value: string | null;
+  verification_source: string | null;
+  verification_notes: string | null;
+  checked_by: string;
+  checked_at: string;
+}
+
+export interface InstallationControlCapability {
+  manufacturerId: ManufacturerId | null;
+  controlTier: string;
+  supportsControl: boolean;
+  supportedParameters: string[];
+  reason?: string;
 }
 
 export interface TelemetryAlert {
@@ -398,6 +619,7 @@ export interface RemoteCommand {
   rollback_value: string | null;
   created_at: string;
   dispatches?: RemoteCommandDispatch[];
+  verifications?: CommandVerificationRecord[];
 }
 
 export interface FleetAnalyticsReport {

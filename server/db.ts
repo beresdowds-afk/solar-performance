@@ -1134,6 +1134,176 @@ const SCHEMA_MIGRATIONS: SchemaMigration[] = [
       CREATE INDEX IF NOT EXISTS idx_remote_dispatches_tenant ON remote_command_dispatches(tenant_id, dispatched_at);
     `,
   },
+  {
+    version: '007',
+    name: 'multi_manufacturer_inverter_platform',
+    sql: `
+      CREATE TABLE IF NOT EXISTS manufacturer_registry (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        supported_families_json TEXT NOT NULL,
+        supported_models_json TEXT NOT NULL,
+        comm_modules_json TEXT NOT NULL,
+        firmware_notes TEXT NOT NULL,
+        supported_protocols_json TEXT NOT NULL,
+        cloud_endpoints_json TEXT NOT NULL,
+        auth_methods_json TEXT NOT NULL,
+        telemetry_capabilities_json TEXT NOT NULL,
+        control_capabilities_json TEXT NOT NULL,
+        control_tier TEXT NOT NULL,
+        integration_status TEXT NOT NULL,
+        api_docs_availability TEXT NOT NULL,
+        onboarding_notes TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS inverter_assets (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        manufacturer_id TEXT NOT NULL,
+        equipment_model_id TEXT,
+        model_number TEXT NOT NULL,
+        product_family TEXT NOT NULL,
+        rated_capacity_kw REAL NOT NULL,
+        phase_config TEXT NOT NULL DEFAULT '1P',
+        battery_voltage_v REAL,
+        max_pv_input_v REAL,
+        firmware_version TEXT,
+        hardware_revision TEXT,
+        serial_number TEXT NOT NULL,
+        device_identifier TEXT,
+        identification_method TEXT NOT NULL DEFAULT 'verified_manual',
+        status TEXT NOT NULL DEFAULT 'active',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+        FOREIGN KEY (installation_id) REFERENCES installations(id),
+        FOREIGN KEY (manufacturer_id) REFERENCES manufacturer_registry(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_inverter_assets_tenant_inst ON inverter_assets(tenant_id, installation_id, manufacturer_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_inverter_assets_tenant_serial ON inverter_assets(tenant_id, serial_number);
+
+      CREATE TABLE IF NOT EXISTS comm_hardware_devices (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        inverter_asset_id TEXT,
+        integration_id TEXT,
+        manufacturer_id TEXT NOT NULL,
+        hardware_manufacturer TEXT NOT NULL,
+        hardware_model TEXT NOT NULL,
+        hardware_type TEXT NOT NULL,
+        serial_number TEXT NOT NULL,
+        firmware_version TEXT,
+        communication_type TEXT NOT NULL,
+        wifi_ssid TEXT,
+        wifi_verified INTEGER NOT NULL DEFAULT 0,
+        connection_status TEXT NOT NULL DEFAULT 'registered',
+        last_communication_at TEXT,
+        onboarding_stage TEXT NOT NULL DEFAULT 'completed',
+        registered_by_user_id TEXT NOT NULL,
+        registered_by_role TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+        FOREIGN KEY (installation_id) REFERENCES installations(id),
+        FOREIGN KEY (inverter_asset_id) REFERENCES inverter_assets(id),
+        FOREIGN KEY (integration_id) REFERENCES telemetry_integrations(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_comm_hw_tenant_inst ON comm_hardware_devices(tenant_id, installation_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_comm_hw_tenant_serial ON comm_hardware_devices(tenant_id, serial_number);
+
+      CREATE TABLE IF NOT EXISTS vendor_cloud_accounts (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        manufacturer_id TEXT NOT NULL,
+        account_label TEXT NOT NULL,
+        auth_method TEXT NOT NULL,
+        cloud_base_url TEXT NOT NULL,
+        credentials_encrypted TEXT NOT NULL,
+        access_token_encrypted TEXT,
+        refresh_token_encrypted TEXT,
+        token_expires_at TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        last_auth_check_at TEXT,
+        last_error TEXT,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (tenant_id) REFERENCES tenants(id),
+        FOREIGN KEY (manufacturer_id) REFERENCES manufacturer_registry(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_vendor_accounts_tenant_mfr ON vendor_cloud_accounts(tenant_id, manufacturer_id, status);
+
+      CREATE TABLE IF NOT EXISTS telemetry_extended_records (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        integration_id TEXT NOT NULL,
+        inverter_asset_id TEXT,
+        manufacturer_id TEXT NOT NULL,
+        model_number TEXT,
+        comm_hardware_id TEXT,
+        source_provider TEXT NOT NULL,
+        source_timestamp TEXT NOT NULL,
+        ingested_at TEXT NOT NULL,
+        data_quality TEXT NOT NULL,
+        communication_status TEXT NOT NULL,
+        measurements_json TEXT NOT NULL,
+        units_json TEXT NOT NULL,
+        raw_payload_json TEXT NOT NULL,
+        payload_hash TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tel_ext_tenant_inst_time ON telemetry_extended_records(tenant_id, installation_id, source_timestamp DESC);
+      CREATE INDEX IF NOT EXISTS idx_tel_ext_dedup ON telemetry_extended_records(integration_id, source_timestamp, payload_hash);
+
+      CREATE TABLE IF NOT EXISTS normalized_fault_events (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        inverter_asset_id TEXT,
+        integration_id TEXT,
+        manufacturer_id TEXT NOT NULL,
+        manufacturer_fault_code TEXT NOT NULL,
+        original_description TEXT NOT NULL,
+        normalized_category TEXT NOT NULL,
+        interpreted INTEGER NOT NULL DEFAULT 1,
+        severity TEXT NOT NULL,
+        recommended_action TEXT NOT NULL,
+        first_occurrence TEXT NOT NULL,
+        last_occurrence TEXT NOT NULL,
+        occurrence_count INTEGER NOT NULL DEFAULT 1,
+        current_status TEXT NOT NULL DEFAULT 'active',
+        resolution_status TEXT NOT NULL DEFAULT 'open',
+        resolved_by TEXT,
+        resolved_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_fault_events_tenant_status ON normalized_fault_events(tenant_id, current_status, last_occurrence DESC);
+
+      CREATE TABLE IF NOT EXISTS command_state_verifications (
+        id TEXT PRIMARY KEY,
+        command_id TEXT NOT NULL,
+        dispatch_id TEXT,
+        tenant_id TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        manufacturer_id TEXT,
+        lifecycle_stage TEXT NOT NULL,
+        verification_status TEXT NOT NULL,
+        parameter_name TEXT NOT NULL,
+        original_value TEXT,
+        requested_value TEXT NOT NULL,
+        observed_value TEXT,
+        verification_source TEXT,
+        verification_notes TEXT,
+        checked_by TEXT NOT NULL,
+        checked_at TEXT NOT NULL,
+        FOREIGN KEY (command_id) REFERENCES remote_commands(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_cmd_verif_command ON command_state_verifications(command_id, checked_at DESC);
+    `,
+  },
 ];
 
 export function runSchemaMigrations(): { applied: string[]; total: number } {

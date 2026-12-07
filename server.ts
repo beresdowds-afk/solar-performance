@@ -59,7 +59,11 @@ import {
   REMOTE_PARAM_SPECS,
   dispatchRemoteCommandToHardware,
   listCommandDispatches,
+  listCommandVerifications,
+  resolveInstallationControlCapabilities,
+  verifyRemoteCommandPhysicalState,
 } from './server/remoteCommandDispatcher.ts';
+import { registerMultiManufacturerRoutes } from './server/multiManufacturerRoutes.ts';
 import { getInstallationWeather } from './server/weather.ts';
 import type { AdapterType, EquipmentModel, Installation, LoadItem, TelemetryPoint, TenantUser, UserRole } from './server/types.ts';
 
@@ -2532,12 +2536,22 @@ app.get('/api/remote-commands', (req, res) => {
     .all(ctx.tenantId) as Array<Record<string, unknown> & { id: string }>;
 
   const dispatchesByCmd = listCommandDispatches(rawCommands.map((c) => c.id));
+  const verificationsByCmd = listCommandVerifications(rawCommands.map((c) => c.id));
   const commands = rawCommands.map((cmd) => ({
     ...cmd,
     dispatches: dispatchesByCmd.get(cmd.id) || [],
+    verifications: verificationsByCmd.get(cmd.id) || [],
   }));
 
-  res.json({ commands, permittedParameters: REMOTE_PARAM_BOUNDS });
+  const tenantInsts = db
+    .prepare('SELECT id FROM installations WHERE tenant_id = ?')
+    .all(ctx.tenantId) as unknown as Array<{ id: string }>;
+  const installationCapabilities: Record<string, ReturnType<typeof resolveInstallationControlCapabilities>> = {};
+  for (const inst of tenantInsts) {
+    installationCapabilities[inst.id] = resolveInstallationControlCapabilities(ctx.tenantId, inst.id);
+  }
+
+  res.json({ commands, permittedParameters: REMOTE_PARAM_BOUNDS, installationCapabilities });
 });
 
 app.post('/api/remote-commands', (req, res) => {
@@ -2564,6 +2578,20 @@ app.post('/api/remote-commands', (req, res) => {
   const rule = REMOTE_PARAM_BOUNDS[parameter_name];
   if (!rule) {
     res.status(400).json({ error: `Unsupported or prohibited L2 parameter "${parameter_name}".` });
+    return;
+  }
+
+  // Section 10: Capability-aware command validation before even creating a proposal
+  const caps = resolveInstallationControlCapabilities(ctx.tenantId, installation_id);
+  if (!caps.supportsControl || (caps.supportedParameters.length > 0 && !caps.supportedParameters.includes(parameter_name))) {
+    res.status(400).json({
+      code: 'CAPABILITY_NOT_SUPPORTED',
+      error:
+        caps.reason ||
+        `Remote control of "${parameter_name}" is not supported for this installation's inverter capability tier (${caps.controlTier}).`,
+      manufacturer_id: caps.manufacturerId,
+      control_tier: caps.controlTier,
+    });
     return;
   }
 
@@ -2682,6 +2710,17 @@ app.post('/api/remote-commands/:id/decide', async (req, res) => {
       actorRole: ctx.user.role,
     });
 
+    if (dispatch.capability_rejected) {
+      res.status(400).json({
+        ok: false,
+        code: 'CAPABILITY_NOT_SUPPORTED',
+        status: cmd.status,
+        error: dispatch.error || 'Remote control is not supported for this inverter model or capability tier.',
+        hardware_dispatch: dispatch,
+      });
+      return;
+    }
+
     if (dispatch.delivered) {
       db.prepare(
         `UPDATE remote_commands SET status = 'executed', approved_by = ?, executed_at = ? WHERE id = ?`
@@ -2784,6 +2823,43 @@ app.post('/api/remote-commands/:id/decide', async (req, res) => {
   res.status(400).json({ error: `Unsupported action "${String(action)}". Expected approve_and_execute, reject, or rollback.` });
 });
 
+// 10b. Independent Physical State Verification for L2 Remote Commands (Section 11)
+app.post('/api/remote-commands/:id/verify-state', async (req, res) => {
+  const ctx = requireAuth(req, res);
+  if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'remote command state verification')) return;
+
+  const cmd = db
+    .prepare('SELECT * FROM remote_commands WHERE id = ? AND tenant_id = ?')
+    .get(req.params.id, ctx.tenantId) as
+    | {
+        id: string;
+        tenant_id: string;
+        installation_id: string;
+        status: string;
+        policy_validation_status: string;
+        parameter_name: string;
+        current_value: string;
+        proposed_value: string;
+        unit: string;
+        idempotency_key: string;
+        rollback_value: string | null;
+      }
+    | undefined;
+  if (!cmd) {
+    res.status(404).json({ error: 'Remote command not found in active tenant.' });
+    return;
+  }
+
+  const verification = await verifyRemoteCommandPhysicalState({
+    command: cmd,
+    actorUserId: ctx.user.id,
+    actorRole: ctx.user.role,
+  });
+
+  res.json({ ok: true, verification });
+});
+
 // 11. Phase 7: Predictive Fleet Analytics & Continuous Improvement Cohort (Section 2.11 / 11)
 app.get('/api/analytics/fleet', (req, res) => {
   const ctx = requireAuth(req, res);
@@ -2799,6 +2875,9 @@ registerV1Routes(app);
 
 // 13. Super Admin Platform Management APIs (platform_admin RBAC enforced)
 registerAdminRoutes(app);
+
+// 14. Multi-Manufacturer Inverter Platform, 11-Step Onboarding, Vendor Auth & Fault Intelligence APIs
+registerMultiManufacturerRoutes(app, requireAuth);
 
 // Vite Dev Middleware or Production Static Serving on Port 3000
 export async function startServer(): Promise<http.Server> {

@@ -3,6 +3,7 @@ import { shouldSeedDemoData } from './config.ts';
 import { db, recordAuditEvent } from './db.ts';
 import { calculatePvExpectedOutput } from './engineering.ts';
 import { seedGovernancePoliciesIfEmpty } from './governance.ts';
+import { seedManufacturerRegistry } from './manufacturers/registry.ts';
 import type { StringConfig } from './types.ts';
 
 export const DEMO_TENANT_IDS = ['tenant-helios-ng', 'tenant-savanna-solar'] as const;
@@ -1265,6 +1266,7 @@ function syncLegacyUsersToPlatform(): void {
  */
 export function seedEssentialCatalogIfEmpty(): void {
   seedGovernancePoliciesIfEmpty();
+  seedManufacturerRegistry();
 
   const planCount = (db.prepare('SELECT COUNT(*) as cnt FROM plans').get() as { cnt: number }).cnt;
   if (planCount > 0) return;

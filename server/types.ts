@@ -328,7 +328,39 @@ export interface AuditEvent {
   created_at: string;
 }
 
-export type AdapterType = 'deye_cloud' | 'victron_vrm' | 'mqtt_gateway' | 'smart_meter';
+export type ManufacturerId =
+  | 'deye'
+  | 'victron'
+  | 'growatt'
+  | 'must'
+  | 'felicity'
+  | 'solis'
+  | 'srne'
+  | 'huawei'
+  | 'sungrow'
+  | 'luxpower'
+  | 'sako'
+  | 'sunpolo'
+  | 'lithtech'
+  | 'thinkpower';
+
+export type AdapterType =
+  | 'deye_cloud'
+  | 'victron_vrm'
+  | 'solis_cloud'
+  | 'growatt_cloud'
+  | 'huawei_fusionsolar'
+  | 'sungrow_isolarcloud'
+  | 'luxpower_gateway'
+  | 'must_modbus'
+  | 'felicity_modbus'
+  | 'srne_modbus'
+  | 'sako_modbus'
+  | 'sunpolo_modbus'
+  | 'lithtech_modbus'
+  | 'thinkpower_modbus'
+  | 'mqtt_gateway'
+  | 'smart_meter';
 
 export interface TelemetryIntegration {
   id: string;

@@ -1,0 +1,866 @@
+MASTER AI STUDIO IMPLEMENTATION PROMPT
+
+LYRA Solar Performance Intelligence — Secure Google Cloud Infrastructure Deployment Automation Using Workload Identity Federation (WIF)
+
+1. Mission and expected outcome
+
+Inspect the existing GitHub repository:
+
+"beresdowds-afk/solar-performance"
+
+Create a production-oriented, executable Bash infrastructure deployment script:
+
+"deploy_lyra_gcp_infrastructure.sh"
+
+The script must implement the recommended Google Cloud infrastructure for LYRA — Solar Performance Intelligence — using Google Cloud Workload Identity Federation (WIF) and short-lived service-account impersonation.
+
+The infrastructure must support:
+
+- Multi-manufacturer inverter integrations.
+- Wi-Fi inverter registration and identification.
+- Real-time telemetry ingestion.
+- Manufacturer cloud API polling.
+- MQTT telemetry ingestion through EMQX.
+- PostgreSQL operational data storage.
+- Multi-tenant device and customer isolation.
+- AI-powered diagnostics and fault interpretation.
+- Secure remote inverter command workflows.
+- Command acknowledgement and physical-state verification.
+- Historical telemetry and performance reporting.
+- Future fleet analytics and predictive maintenance.
+
+This is an infrastructure automation task, not an application rewrite.
+
+Required deliverables:
+
+1. An executable infrastructure deployment ".sh" file.
+2. Supporting architecture and deployment documentation.
+3. An IAM permissions matrix.
+4. A resource inventory.
+5. A cost estimate.
+6. A software-only validation report.
+7. A feature branch and pull request.
+
+Do not provision GCP resources, deploy application code or incur infrastructure costs while performing this coding task.
+
+---
+
+2. Mandatory repository-first inspection
+
+Before writing the script, inspect the existing repository and report the findings.
+
+Inspect:
+
+- React/Vite frontend.
+- Express/Node.js backend.
+- Existing Dockerfiles.
+- Application entry points.
+- Existing Cloud Run deployment configuration.
+- Existing database implementation.
+- SQLite database files, including "solar_intelligence.db".
+- Database repositories, ORM and migration architecture.
+- Manufacturer integrations.
+- Deye Cloud normalizer.
+- Victron VRM normalizer.
+- EMQX MQTT JSON normalizer.
+- Telemetry ingestion endpoint.
+- Background polling implementation.
+- Existing "polling_interval_sec" handling.
+- Device registration and identification.
+- Tenant isolation.
+- Authentication and authorization.
+- Fault interpretation and diagnostics.
+- Remote dispatch implementation.
+- Existing acknowledgement and physical-state verification.
+- Existing storage and file handling.
+- Existing environment variables and secret references.
+- GitHub Actions workflows.
+- Existing WIF configuration references.
+- Existing deployment scripts.
+
+Identify which infrastructure components are already implemented, which are incomplete and which are genuinely missing.
+
+Do not create duplicate application engines, telemetry processors, manufacturer adapters, databases or background workers.
+
+Produce a repository inspection report before finalizing the infrastructure plan.
+
+3. Authentication: Workload Identity Federation and service-account impersonation
+
+WIF is mandatory.
+
+The previously identified human Google account is:
+
+"adebayoolusola39@gmail.com"
+
+Do not assume this Gmail address is a Google Cloud service account.
+
+A Google Cloud service account normally has this form:
+
+"SERVICE_ACCOUNT_NAME@PROJECT_ID.iam.gserviceaccount.com"
+
+The script must distinguish between:
+
+1. Human administrator identity.
+2. External federated identity.
+3. WIF workload identity pool.
+4. WIF provider.
+5. Dedicated Google Cloud deployment service account.
+6. Application runtime service accounts.
+
+The execution model must be:
+
+1. An approved external environment obtains a short-lived identity token.
+2. WIF validates the token against the configured provider and trust conditions.
+3. The federated identity impersonates the designated Google Cloud deployment service account.
+4. The deployment service account performs only its authorized infrastructure operations.
+5. Short-lived credentials are used throughout the execution.
+
+For GitHub Actions, use GitHub OIDC.
+
+The intended repository is:
+
+"beresdowds-afk/solar-performance"
+
+Restrict the WIF trust condition to the approved repository and branch. The intended production branch restriction is "refs/heads/main", unless an explicitly approved alternative is configured.
+
+Never use:
+
+- Long-lived service-account JSON keys.
+- Static Google Cloud credentials in GitHub Secrets.
+- Downloaded service-account private keys.
+- The human Gmail account as an application runtime identity.
+- Broad unrestricted WIF trust conditions.
+
+Inspect existing WIF configuration before making recommendations or changes.
+
+Do not create a duplicate pool or provider if a suitable one already exists.
+
+Do not modify existing trust conditions or grant impersonation permissions without documenting the change and its justification.
+
+Require explicit configuration of the target service-account email. Never invent an identity.
+
+4. Configuration variables
+
+The script must support configuration through environment variables or a protected configuration file.
+
+At minimum:
+
+- "GCP_PROJECT_ID"
+- "GCP_PROJECT_NUMBER"
+- "GCP_REGION"
+- "WIF_POOL_ID"
+- "WIF_PROVIDER_ID"
+- "WIF_PROVIDER_RESOURCE"
+- "WIF_AUDIENCE"
+- "WIF_SUBJECT"
+- "DEPLOYMENT_SERVICE_ACCOUNT"
+- "RUNTIME_SERVICE_ACCOUNT"
+- "TELEMETRY_SERVICE_ACCOUNT"
+- "MQTT_SERVICE_ACCOUNT"
+- "DATABASE_INSTANCE_NAME"
+- "GCS_BUCKET_NAME"
+- "ARTIFACT_REGISTRY_REPOSITORY"
+
+The proposed region is:
+
+"europe-west1"
+
+This is a planning default, not confirmation that the LYRA project already exists there.
+
+Discover the actual GCP project, project number, billing status and existing region before any infrastructure operation.
+
+If essential configuration is missing, stop and report exactly what is required.
+
+5. Target Google Cloud infrastructure architecture
+
+Implement the following infrastructure architecture, inspecting and reusing existing resources wherever possible.
+
+5.1 Cloud Run — application hosting
+
+Purpose: Host the LYRA application backend and API.
+
+Inspect whether the existing React/Vite frontend and Express/Node.js backend should run as:
+
+- One combined Cloud Run service; or
+- Separate frontend/API and backend services.
+
+Choose the simplest suitable arrangement based on the existing codebase.
+
+Requirements:
+
+- Region: "europe-west1", subject to verification.
+- Container images from Artifact Registry.
+- Dedicated runtime service account.
+- Cloud SQL connectivity.
+- Secret Manager integration.
+- Cloud Storage access.
+- Authenticated internal service-to-service communication.
+- Health and readiness checks.
+- Appropriate CPU and memory.
+- Minimum instances zero initially unless justified.
+- Controlled maximum instances.
+- Appropriate concurrency and request timeout.
+- Cloud Logging and Monitoring.
+
+Do not give public API identities unrestricted database administration access.
+
+5.2 Cloud SQL for PostgreSQL — authoritative operational database
+
+Purpose: Provide the central production database for LYRA.
+
+Proposed instance:
+
+"lyra-postgres-prod"
+
+Engine:
+
+PostgreSQL 16, subject to current regional availability.
+
+Initial planning configuration:
+
+- SSD storage: approximately 20–50 GB, subject to workload estimates.
+- Modest initial compute tier.
+- Storage auto-increase with suitable limits where supported.
+- Automated backups enabled.
+- Point-in-time recovery enabled where supported.
+- Private IP preferred.
+- Public IP disabled unless an explicitly approved exception is justified.
+- High availability assessed against production availability and cost requirements.
+
+Do not treat these planning values as approved purchases. Present the actual proposed tier, storage configuration and estimated recurring cost before creation.
+
+PostgreSQL must be the authoritative operational database for:
+
+- Users and identity references.
+- Organizations and tenants.
+- Customers and installers.
+- Inverter registrations.
+- Manufacturer and model registry.
+- Device communication configurations.
+- Integration configuration references.
+- Telemetry metadata and normalized readings.
+- Latest inverter state.
+- Device connectivity and health.
+- Fault codes and diagnostic results.
+- Dispatch requests and command records.
+- Acknowledgements and verification records.
+- Audit logs.
+- Subscription and billing references.
+- Configuration and integration status.
+
+Use logical schemas where appropriate:
+
+"identity"
+"tenancy"
+"manufacturers"
+"devices"
+"integrations"
+"telemetry"
+"diagnostics"
+"dispatch"
+"analytics"
+"billing"
+"audit"
+
+Use native PostgreSQL partitioning for high-volume time-series telemetry where justified.
+
+Do not assume TimescaleDB or other third-party extensions are available on Cloud SQL.
+
+Create separate database access roles for the application and relevant workers.
+
+Use the supported Cloud SQL authentication model and avoid a single unrestricted database credential throughout the application.
+
+Inspect the existing SQLite database and persistence architecture.
+
+Produce a safe SQLite-to-PostgreSQL migration plan. Preserve existing data and do not delete or overwrite SQLite files.
+
+The infrastructure script must not perform an unapproved production data migration.
+
+5.3 VPC and private database networking
+
+Proposed network:
+
+"lyra-vpc"
+
+Proposed application subnet:
+
+"10.250.0.0/20"
+
+Proposed private service access range:
+
+"10.251.0.0/16"
+
+These are planning values only. Inspect existing networks and CIDR ranges before proposing creation.
+
+Requirements:
+
+- Reuse an existing suitable VPC.
+- Configure supported private connectivity between Cloud Run and Cloud SQL.
+- Configure Private Service Access or the currently recommended private connectivity mechanism.
+- Avoid unrestricted public database access.
+- Restrict network access to the minimum required.
+- Avoid redundant peering connections, subnets and firewall rules.
+- Verify connectivity prerequisites before database provisioning.
+
+5.4 Artifact Registry — container image repository
+
+Proposed repository:
+
+"lyra-registry"
+
+Purpose:
+
+- Store versioned LYRA container images.
+- Support controlled Cloud Run deployments.
+- Provide secure image publishing and retrieval.
+
+Requirements:
+
+- Reuse an existing suitable Docker repository.
+- Restrict publishing to the deployment identity.
+- Permit appropriate image retrieval by Cloud Run.
+- Prefer immutable image tags or digest-based deployment references.
+- Do not make images public.
+
+Do not rebuild or deploy application code as an unintended side effect.
+
+5.5 Cloud Storage — private telemetry and file archive
+
+Proposed bucket:
+
+"lyra-production-data"
+
+Check global bucket-name availability and use an explicitly configured unique name if necessary.
+
+Use private storage for:
+
+- "raw-telemetry/"
+- "diagnostic-reports/"
+- "customer-exports/"
+- "system-exports/"
+- "integration-archives/"
+
+Requirements:
+
+- Uniform bucket-level access.
+- Public-access prevention.
+- Appropriate encryption at rest.
+- Lifecycle policies for raw telemetry retention and archival.
+- Least-privilege service-account access.
+- No credentials or secrets in stored payloads.
+
+PostgreSQL should initially store normalized operational telemetry, latest device state and operational records. Cloud Storage should retain selected original raw payloads and generated files.
+
+5.6 Secret Manager — credentials and sensitive configuration
+
+Use Secret Manager for manufacturer credentials, database credentials where applicable, MQTT credentials and third-party API secrets.
+
+The manufacturer integration scope must accommodate:
+
+- DEYE
+- Victron Energy
+- Growatt
+- MUST
+- Felicity Solar
+- Solis
+- SRNE
+- Huawei
+- Sungrow
+- LuxPower
+- SAKO Solar
+- Sunpolo
+- Lithtech
+- Think Power
+
+Also support credentials for EMQX and other integrations discovered in the repository.
+
+Do not create fake credentials or placeholder secret values.
+
+Create secret containers only when needed. Secret values must be added separately through an approved secure process.
+
+Grant access only to the identity that needs each credential.
+
+Where practical, prevent one manufacturer adapter from reading credentials belonging to unrelated manufacturers.
+
+Never print secret values in logs.
+
+5.7 Pub/Sub — asynchronous event transport
+
+Prepare Pub/Sub for durable asynchronous telemetry and event processing.
+
+Proposed topics:
+
+- "lyra-telemetry-raw"
+- "lyra-telemetry-normalized"
+- "lyra-device-status"
+- "lyra-device-faults"
+- "lyra-diagnostic-events"
+- "lyra-dispatch-events"
+
+Create only topics and subscriptions justified by the inspected application architecture.
+
+Separate processing subscriptions where appropriate for:
+
+1. Raw telemetry processing.
+2. Normalized telemetry persistence.
+3. Device status and fault processing.
+4. Diagnostic processing.
+5. Dispatch acknowledgement processing.
+
+Requirements:
+
+- Authenticated publishers and subscribers.
+- Least-privilege IAM.
+- Retry and acknowledgement handling.
+- Dead-letter handling where justified.
+- Appropriate message retention.
+- Idempotent event processing.
+- Protection against duplicate telemetry persistence during retries.
+
+Do not create duplicate event infrastructure if an existing equivalent mechanism is already present.
+
+5.8 Cloud Scheduler — scheduled manufacturer polling
+
+Use Cloud Scheduler to trigger authenticated background polling.
+
+The polling worker must respect each device's:
+
+"polling_interval_sec"
+
+Do not assume every inverter should be polled at the same frequency.
+
+Prefer a controlled scheduler that invokes a polling worker. The worker should retrieve due devices from PostgreSQL and execute their manufacturer-specific adapters.
+
+The polling architecture must support:
+
+- Tenant and device status checks.
+- Manufacturer API rate limits.
+- Retry and exponential backoff.
+- Prevention of overlapping polling for the same device.
+- Recording last successful and failed polling times.
+- Publishing normalized telemetry or events into the common pipeline.
+
+Avoid creating one Scheduler job per inverter unless justified by actual technical requirements.
+
+5.9 Cloud Run Jobs — background processing
+
+Use Cloud Run Jobs for appropriate scheduled or batch processing, including:
+
+- Manufacturer cloud polling.
+- Telemetry normalization where separate execution is appropriate.
+- Historical telemetry processing.
+- Scheduled reconciliation.
+- Diagnostic batch processing.
+
+Reuse the existing worker architecture where practical.
+
+Do not create one separate worker for every manufacturer without evidence that it is necessary.
+
+Do not run continuously active instances when scheduled jobs are sufficient.
+
+5.10 EMQX — MQTT broker
+
+EMQX is a separate MQTT broker layer. It must not be treated as a Cloud Run application service or confused with Pub/Sub.
+
+Inspect the existing EMQX integration and determine whether a broker is already deployed.
+
+If MQTT is required, recommend a separately operated EMQX broker deployment or suitable managed provider.
+
+The broker must support:
+
+- MQTT over TLS.
+- Client authentication.
+- Topic-level authorization.
+- Device identity.
+- Tenant association.
+- Connection monitoring.
+- Appropriate message-delivery guarantees.
+- Secure credentials.
+- Integration with the LYRA ingestion API or event pipeline.
+
+Do not host a persistent MQTT broker inside an ordinary Cloud Run request-serving container.
+
+Do not automatically provision GKE or Compute Engine for EMQX.
+
+Present the deployment alternatives, operational implications and recurring costs before provisioning a broker.
+
+5.11 Cloud Logging and Cloud Monitoring
+
+Configure operational visibility for:
+
+- Cloud Run availability and errors.
+- API latency.
+- Database connectivity and utilization.
+- Manufacturer API failures.
+- Polling execution failures.
+- MQTT connection and ingestion failures.
+- Pub/Sub backlog and dead-letter events.
+- Scheduler failures.
+- Background job failures.
+- Relevant security and access events.
+
+Create a small set of meaningful alerts.
+
+Do not log credentials, tokens, customer secrets or unnecessary personal information.
+
+6. Required architecture and data flow
+
+The architecture must implement this logical flow:
+
+1. Manufacturer cloud APIs and physical inverter Wi-Fi/MQTT devices supply telemetry.
+2. LYRA authenticates and identifies the source, tenant, manufacturer and inverter.
+3. Existing manufacturer normalizers validate and normalize payloads.
+4. The normalized telemetry pipeline handles common device data.
+5. Pub/Sub distributes asynchronous events where required.
+6. PostgreSQL stores authoritative operational records and normalized telemetry.
+7. Cloud Storage retains selected original payloads and generated reports.
+8. Cloud Scheduler triggers background polling.
+9. Cloud Run Jobs execute scheduled polling and processing.
+10. The diagnostics engine interprets normalized telemetry and fault information.
+11. The dispatch engine handles authorized inverter parameter changes.
+12. Audit records capture the complete command lifecycle.
+
+Remote dispatch must distinguish:
+
+- Command requested.
+- Command authorized.
+- Command transmitted.
+- Device acknowledgement received.
+- Physical parameter or state change independently verified.
+
+A successful API request or command transmission must never be represented as proof of a physical inverter change.
+
+The MQTT ingestion route and manufacturer cloud API route must converge on the same canonical telemetry processing architecture. Do not create competing telemetry engines.
+
+7. Components deliberately deferred
+
+Do not automatically provision these during the initial infrastructure implementation.
+
+BigQuery: Defer until fleet analytics, cross-tenant reporting or predictive maintenance justify an analytical warehouse.
+
+Memorystore / Redis: Defer until measured caching, rate-limiting or coordination requirements justify it.
+
+GKE: Defer unless a persistent clustered MQTT broker or other workload genuinely requires Kubernetes.
+
+Cloud Spanner: Not required for the initial architecture.
+
+Multiple PostgreSQL databases: Do not create one database per manufacturer or customer without a demonstrated isolation or scaling requirement.
+
+Additional load balancers and Cloud Armor: Assess when traffic and public exposure justify them.
+
+PostgreSQL remains the initial authoritative operational database.
+
+8. IAM identity architecture and permissions
+
+Use separate identities for:
+
+1. Infrastructure deployment.
+2. Cloud Run application runtime.
+3. Telemetry ingestion and polling.
+4. MQTT integration.
+5. Database access, where a separate identity is required by the selected authentication model.
+
+The deployment identity must not become the permanent application runtime identity.
+
+Telemetry polling must not automatically receive remote-dispatch permissions.
+
+For every IAM grant, document:
+
+- Principal.
+- Exact role.
+- Resource scope.
+- Business purpose.
+- Temporary or permanent status.
+- Why a narrower permission is insufficient.
+- Verification command.
+
+Prefer resource-level permissions rather than project-wide grants.
+
+Do not grant Owner or Editor.
+
+Do not replace IAM policies blindly or modify existing runtime identities without evidence.
+
+9. Infrastructure deployment phases
+
+The shell script must support independently selectable phases.
+
+Phase 0 — Read-only inspection
+
+Inspect and report:
+
+- Project identity and billing status.
+- WIF pool and provider.
+- Deployment service account.
+- Cloud Run.
+- Artifact Registry.
+- Cloud SQL.
+- VPC and private connectivity.
+- Cloud Storage.
+- Secret Manager.
+- Pub/Sub.
+- Cloud Scheduler.
+- Cloud Run Jobs.
+- Enabled APIs.
+- EMQX deployment evidence.
+
+No infrastructure changes are permitted.
+
+Phase 1 — Core infrastructure
+
+After explicit authorization, create or reuse:
+
+- Required Google Cloud APIs.
+- Dedicated service accounts.
+- Artifact Registry.
+- VPC and private connectivity.
+- Cloud SQL PostgreSQL.
+- Private Cloud Storage.
+- Secret Manager foundations.
+- Cloud Run infrastructure configuration.
+
+Cloud SQL creation or resizing requires separate cost approval.
+
+Phase 2 — Event processing and background execution
+
+Create or reuse:
+
+- Pub/Sub topics and subscriptions.
+- Cloud Scheduler.
+- Cloud Run Jobs.
+- Authenticated service-to-service permissions.
+
+Phase 3 — MQTT integration
+
+Only after broker selection and cost approval:
+
+- EMQX connectivity.
+- TLS configuration.
+- Authentication.
+- Topic authorization.
+- LYRA ingestion integration.
+
+Phase 4 — Advanced analytics
+
+Assess BigQuery, Memorystore and other additional components only when supported by measured workload requirements.
+
+10. Shell script engineering requirements
+
+The script must:
+
+- Use "#!/usr/bin/env bash".
+- Use "set -Eeuo pipefail".
+- Validate prerequisites and required tools.
+- Verify project identity and billing status.
+- Verify WIF authentication.
+- Verify service-account impersonation.
+- Detect existing resources.
+- Be idempotent.
+- Avoid destructive operations.
+- Redact sensitive information.
+- Use numbered execution stages.
+- Produce concise, understandable output.
+- Stop on failed prerequisites.
+- Provide clear error messages.
+- Record resource names and identifiers.
+- Avoid large unfiltered terminal output.
+
+Support these commands:
+
+chmod +x deploy_lyra_gcp_infrastructure.sh
+
+./deploy_lyra_gcp_infrastructure.sh --help
+
+./deploy_lyra_gcp_infrastructure.sh --inspect
+
+./deploy_lyra_gcp_infrastructure.sh --plan
+
+./deploy_lyra_gcp_infrastructure.sh --verify
+
+For actual deployment, require:
+
+./deploy_lyra_gcp_infrastructure.sh --apply
+
+Support phase selection, for example:
+
+./deploy_lyra_gcp_infrastructure.sh --phase 1 --plan
+
+./deploy_lyra_gcp_infrastructure.sh --phase 1 --apply
+
+./deploy_lyra_gcp_infrastructure.sh --phase 2 --plan
+
+./deploy_lyra_gcp_infrastructure.sh --phase 2 --apply
+
+The script must clearly distinguish inspection, planning, application and verification.
+
+Do not describe an operation as a true dry run when the underlying Google Cloud command does not support one. Use explicit inspection and confirmation gates instead.
+
+Never execute destructive operations such as:
+
+- Project deletion.
+- Cloud SQL instance deletion.
+- Production bucket deletion.
+- Database replacement.
+- Unapproved IAM policy replacement.
+- Production data deletion.
+
+11. Cost and approval safeguards
+
+The initial architecture must minimize recurring costs while providing a secure production foundation.
+
+Use:
+
+- Cloud Run scale-to-zero where practical.
+- Controlled maximum instances.
+- Modest initial PostgreSQL sizing.
+- Cloud Storage lifecycle policies.
+- Appropriate Pub/Sub retention.
+- Scheduled workers where suitable.
+- No unnecessary GKE cluster.
+- No premature BigQuery or Redis deployment.
+
+Before any billable resource creation, display:
+
+- GCP project ID and number.
+- Region.
+- Deployment service account.
+- WIF provider and pool.
+- Proposed resources.
+- Existing resources to be reused.
+- Resources to be modified.
+- Proposed database tier and storage.
+- Expected recurring costs where reliably calculable.
+- Unresolved prerequisites.
+
+Require explicit "--apply" authorization.
+
+Require a separate explicit confirmation before creating or resizing Cloud SQL.
+
+Do not create a resource whose configuration or cost has not been approved.
+
+Do not deploy application code, modify DNS or change custom-domain mappings.
+
+12. Post-deployment verification logic
+
+Implement verification commands for:
+
+- Effective authenticated identity.
+- WIF provider and pool.
+- Service-account impersonation.
+- Cloud Run services.
+- Artifact Registry.
+- Cloud SQL instance and private connectivity.
+- Cloud Storage security configuration.
+- Secret Manager metadata and IAM.
+- Pub/Sub topics and subscriptions.
+- Cloud Scheduler jobs.
+- Cloud Run Jobs.
+- VPC and networking.
+- Relevant IAM permissions.
+
+Never expose passwords, secret values, OAuth tokens or private credentials.
+
+The verification report must distinguish:
+
+- Successfully created resources.
+- Existing resources reused.
+- Resources requiring remediation.
+- Resources not created.
+- Outstanding manual configuration.
+- Security concerns.
+- Estimated recurring costs.
+
+13. Required deliverables
+
+Create:
+
+1. "deploy_lyra_gcp_infrastructure.sh" — executable infrastructure deployment script.
+2. "LYRA_GCP_INFRASTRUCTURE_ARCHITECTURE.md" — architecture and component/data-flow documentation.
+3. "LYRA_GCP_INFRASTRUCTURE_README.md" — prerequisites, WIF configuration, setup, execution and rollback instructions.
+4. "LYRA_GCP_IAM_MATRIX.md" — principals, roles, scopes and justifications.
+5. "LYRA_GCP_RESOURCE_INVENTORY.md" — resources classified as existing, reusable, requiring modification, missing or deferred.
+6. "LYRA_GCP_COST_ESTIMATE.md" — component-level cost estimates and assumptions.
+7. "LYRA_GCP_INFRASTRUCTURE_VALIDATION.md" — validation and security test results.
+
+The architecture documentation must include a component diagram illustrating:
+
+- Cloud Run.
+- Cloud SQL PostgreSQL.
+- VPC/private connectivity.
+- Artifact Registry.
+- Cloud Storage.
+- Secret Manager.
+- Pub/Sub.
+- Cloud Scheduler.
+- Cloud Run Jobs.
+- EMQX.
+
+Explain how these services interact and which service identities are authorized to access them.
+
+14. Validation and GitHub delivery restrictions
+
+Work in a dedicated feature branch.
+
+Do not commit directly to "main".
+
+Do not merge the pull request.
+
+Do not execute the deployment script against production GCP during development.
+
+Do not provision resources or incur GCP costs.
+
+Run software-only validation:
+
+- Bash syntax validation using "bash -n".
+- ShellCheck if available.
+- Static checks for unsafe commands.
+- Dry-run tests using mocks or controlled command execution.
+- WIF authentication failure tests.
+- Service-account impersonation prerequisite tests.
+- Verification that "--inspect" and "--plan" cannot create resources.
+- Verification that "--verify" does not mutate infrastructure.
+- Idempotency checks.
+- Secret redaction checks.
+
+Create a pull request containing all deliverables and a summary of the proposed infrastructure.
+
+15. Final acceptance criteria
+
+The task is complete only when:
+
+1. The actual ".sh" file contains concrete provisioning logic, not just descriptive documentation.
+2. Repository and infrastructure inspection are completed first.
+3. Existing resources are reused where appropriate.
+4. WIF and short-lived service-account impersonation are implemented.
+5. Long-lived service-account keys are prohibited.
+6. Cloud Run is explicitly addressed.
+7. Cloud SQL PostgreSQL 16 is explicitly configured as the operational database.
+8. VPC and private database connectivity are addressed.
+9. Artifact Registry is addressed.
+10. Cloud Storage is configured for private raw telemetry and reports.
+11. Secret Manager supports manufacturer and system credentials.
+12. Pub/Sub supports asynchronous processing.
+13. Cloud Scheduler supports polling.
+14. Cloud Run Jobs support background execution.
+15. EMQX is handled as a separate MQTT broker architecture.
+16. Logging and Monitoring are configured.
+17. BigQuery, Redis and GKE remain deferred unless justified.
+18. The script supports inspection, plan, apply and verification.
+19. Billable resource creation requires explicit authorization.
+20. No GCP provisioning or production application deployment occurs during this coding task.
+21. All deliverables are submitted through a feature branch and pull request.
+
+FINAL DIRECTIVE
+
+Inspect first. Reuse existing infrastructure. Implement only what is missing.
+
+Build a real, executable LYRA Google Cloud infrastructure deployment script with concrete resource configuration, secure WIF authentication, service-account impersonation, least-privilege IAM, controlled costs and independently verifiable deployment phases.
+
+Do not merely write a proposed architecture.
+
+Do not assume the GCP project or service accounts.
+
+Do not provision infrastructure while developing the script.
+
+Do not deploy the application.
+
+Deliver the implementation through a feature branch and pull request, with all supporting documentation and software-only validation results.

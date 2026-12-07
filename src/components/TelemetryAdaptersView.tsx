@@ -1,8 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Radio, Plus, Send, CheckCircle2, RotateCcw, ShieldAlert, RefreshCw, Settings2, Cpu } from 'lucide-react';
+import { Radio, Plus, Send, CheckCircle2, RotateCcw, ShieldAlert, RefreshCw, Settings2, Cpu, ShieldCheck } from 'lucide-react';
 import { apiFetch } from '../api';
+import {
+  FaultIntelligencePanel,
+  InvertersOnboardingPanel,
+  ManufacturersHealthPanel,
+  VendorCloudAccountsPanel,
+  VerificationBadge,
+} from './MultiManufacturerPanels';
 import type {
   Installation,
+  InstallationControlCapability,
   RemoteCommand,
   TelemetryAlert,
   TelemetryIntegration,
@@ -21,12 +29,15 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
   activeTenantId,
   activeUser,
 }) => {
+  const [activeSubTab, setActiveSubTab] = useState<'fleet' | 'manufacturers' | 'onboarding' | 'faults' | 'vendor_auth'>('fleet');
   const [integrations, setIntegrations] = useState<TelemetryIntegration[]>([]);
   const [alerts, setAlerts] = useState<TelemetryAlert[]>([]);
   const [commands, setCommands] = useState<RemoteCommand[]>([]);
+  const [installationCaps, setInstallationCaps] = useState<Record<string, InstallationControlCapability>>({});
   const [runtime, setRuntime] = useState<TelemetryRuntimeStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [pollingId, setPollingId] = useState<string | null>(null);
+  const [verifyingCmdId, setVerifyingCmdId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -72,12 +83,16 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
           alerts: TelemetryAlert[];
           runtime?: TelemetryRuntimeStatus;
         }>('/api/telemetry/integrations'),
-        apiFetch<{ commands: RemoteCommand[] }>('/api/remote-commands'),
+        apiFetch<{
+          commands: RemoteCommand[];
+          installationCapabilities?: Record<string, InstallationControlCapability>;
+        }>('/api/remote-commands'),
       ]);
       setIntegrations(telRes.integrations);
       setAlerts(telRes.alerts);
       setRuntime(telRes.runtime || null);
       setCommands(cmdRes.commands);
+      setInstallationCaps(cmdRes.installationCapabilities || {});
 
       if (telRes.integrations[0] && !telRes.integrations.some((i) => i.id === ingestIntId)) {
         setIngestIntId(telRes.integrations[0].id);
@@ -321,8 +336,56 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
     }
   };
 
+  const handleVerifyCommandState = async (cmdId: string) => {
+    setVerifyingCmdId(cmdId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        verification: { lifecycle_stage: string; verification_status: string; verification_notes: string };
+      }>(`/api/remote-commands/${cmdId}/verify-state`, { method: 'POST' });
+      setNotice(
+        `Physical State Verification [${res.verification.verification_status}]: ${res.verification.verification_notes}`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Physical state verification failed.');
+    } finally {
+      setVerifyingCmdId(null);
+    }
+  };
+
+  const selectedCmdCap = installationCaps[cmdInstId || installations[0]?.id || ''];
+
   return (
     <div className="space-y-6">
+      {/* Unified Multi-Manufacturer Sub-Navigation */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 pb-3 text-xs">
+        {(
+          [
+            ['fleet', 'Fleet, Live Adapters & L2 Control'],
+            ['manufacturers', '14 Manufacturers & Health'],
+            ['onboarding', 'Inverters & 11-Step Wi-Fi Onboarding'],
+            ['faults', 'Fault Intelligence'],
+            ['vendor_auth', 'Vendor Cloud Auth'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setActiveSubTab(id)}
+            className={`px-3 py-1.5 rounded-md font-medium transition-colors ${
+              activeSubTab === id
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       {error && (
         <div className="bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-xs text-red-800">{error}</div>
       )}
@@ -330,6 +393,40 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
         <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3 text-xs text-emerald-900">{notice}</div>
       )}
 
+      {activeSubTab === 'manufacturers' && (
+        <ManufacturersHealthPanel
+          activeTenantId={activeTenantId}
+          activeUser={activeUser}
+          onNotice={setNotice}
+          onError={setError}
+        />
+      )}
+
+      {activeSubTab === 'onboarding' && (
+        <InvertersOnboardingPanel
+          installations={installations}
+          activeTenantId={activeTenantId}
+          onNotice={setNotice}
+          onError={setError}
+          onRefreshParent={loadAll}
+        />
+      )}
+
+      {activeSubTab === 'faults' && (
+        <FaultIntelligencePanel activeTenantId={activeTenantId} onNotice={setNotice} onError={setError} />
+      )}
+
+      {activeSubTab === 'vendor_auth' && (
+        <VendorCloudAccountsPanel
+          activeTenantId={activeTenantId}
+          activeUser={activeUser}
+          onNotice={setNotice}
+          onError={setError}
+        />
+      )}
+
+      {activeSubTab === 'fleet' && (
+        <>
       {/* Live MQTT Broker & Cloud Poller Runtime Bar */}
       {runtime && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -700,21 +797,37 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
           </div>
           <button
             type="submit"
-            className="py-2 px-3 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 whitespace-nowrap"
+            disabled={selectedCmdCap && !selectedCmdCap.supportsControl}
+            className="py-2 px-3 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 whitespace-nowrap disabled:opacity-40"
           >
             Propose L2 Command
           </button>
         </form>
 
+        {selectedCmdCap && !selectedCmdCap.supportsControl && (
+          <div className="bg-amber-50 border border-amber-200 rounded px-3 py-2 text-xs text-amber-900">
+            Control Capability Lock ({selectedCmdCap.controlTier}): {selectedCmdCap.reason || 'This installation is monitoring-only and cannot accept L2 remote parameter writes.'}
+          </div>
+        )}
+
         <div className="space-y-2.5 pt-2">
           {commands.map((cmd) => {
             const latestDispatch = cmd.dispatches?.[0];
+            const latestVerif = cmd.verifications?.[0];
             return (
               <div key={cmd.id} className="border border-slate-200 rounded-md p-3.5 text-xs flex flex-wrap items-center justify-between gap-4">
                 <div className="space-y-1">
-                  <div className="font-mono font-semibold text-slate-900">
-                    {cmd.site_name} · {cmd.parameter_name}: {cmd.current_value}{cmd.unit} → {cmd.proposed_value}{cmd.unit}
-                    <span className="ml-2 text-slate-500">[{cmd.status.toUpperCase()}]</span>
+                  <div className="font-mono font-semibold text-slate-900 flex flex-wrap items-center gap-2">
+                    <span>
+                      {cmd.site_name} · {cmd.parameter_name}: {cmd.current_value}{cmd.unit} → {cmd.proposed_value}{cmd.unit}
+                    </span>
+                    <span className="text-slate-500">[{cmd.status.toUpperCase()}]</span>
+                    {latestVerif && (
+                      <VerificationBadge
+                        stage={latestVerif.lifecycle_stage}
+                        status={latestVerif.verification_status}
+                      />
+                    )}
                   </div>
                   <div className="text-slate-600">
                     {cmd.expected_effect} · Source: {cmd.manufacturer_source}
@@ -770,14 +883,25 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
                       </>
                     )}
                   {cmd.status === 'executed' && (
-                    <button
-                      type="button"
-                      onClick={() => handleDecideRemoteCommand(cmd.id, 'rollback')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      Hardware Rollback to {cmd.rollback_value}{cmd.unit}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={verifyingCmdId === cmd.id}
+                        onClick={() => handleVerifyCommandState(cmd.id)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-slate-800 bg-slate-100 border border-slate-200 rounded hover:bg-slate-200 disabled:opacity-50"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        {verifyingCmdId === cmd.id ? 'Verifying...' : 'Verify Physical State'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDecideRemoteCommand(cmd.id, 'rollback')}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Hardware Rollback to {cmd.rollback_value}{cmd.unit}
+                      </button>
+                    </>
                   )}
                   {cmd.policy_validation_status === 'blocked' && (
                     <span className="inline-flex items-center gap-1 text-red-700 font-medium">
@@ -791,6 +915,8 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
           })}
         </div>
       </div>
+        </>
+      )}
 
       {/* Modal: Register Device */}
       {showRegister && (

@@ -106,12 +106,14 @@ describe('2. Deterministic Engineering Engine & Database Migrations / Health', (
     assert.ok(migrations.some((m) => m.version === '003'));
     assert.ok(migrations.some((m) => m.version === '004'));
     assert.ok(migrations.some((m) => m.version === '005'));
+    assert.ok(migrations.some((m) => m.version === '006'));
+    assert.ok(migrations.some((m) => m.version === '007'));
 
     const health = checkDatabaseHealth();
     assert.equal(health.ok, true);
     assert.equal(health.integrity, 'ok');
     assert.equal(health.journal_mode, 'wal');
-    assert.equal(health.latest_migration, '006');
+    assert.equal(health.latest_migration, '007');
   });
 });
 

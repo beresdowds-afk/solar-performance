@@ -1,11 +1,33 @@
 import { db, recordAuditEvent } from './db.ts';
+import {
+  checkAdapterCircuitAllowed,
+  pollExtendedManufacturerCloud,
+  recordAdapterPollFailure,
+  recordAdapterPollSuccess,
+} from './manufacturers/adapterFramework.ts';
+import { inferManufacturerIdFromAdapterType, validateManufacturerCloudHost } from './manufacturers/registry.ts';
 import { logger } from './observability.ts';
 import { decryptSensitivePushField, encryptSensitivePushField } from './pwa.ts';
 import { ingestAdapterTelemetry } from './telemetryAdapters.ts';
 import { validateMqttTopicName } from './mqttBrokerClient.ts';
 import type { UserRole } from './types.ts';
 
-export type CloudVendorAdapter = 'deye_cloud' | 'victron_vrm';
+export type CloudVendorAdapter =
+  | 'deye_cloud'
+  | 'victron_vrm'
+  | 'solis_cloud'
+  | 'growatt_cloud'
+  | 'huawei_fusionsolar'
+  | 'sungrow_isolarcloud';
+
+const CLOUD_POLLABLE_ADAPTERS: CloudVendorAdapter[] = [
+  'deye_cloud',
+  'victron_vrm',
+  'solis_cloud',
+  'growatt_cloud',
+  'huawei_fusionsolar',
+  'sungrow_isolarcloud',
+];
 
 export interface IntegrationTransportConfigRow {
   integration_id: string;
@@ -212,14 +234,17 @@ export function upsertIntegrationTransportConfig(params: {
   if (params.cloudBaseUrl !== undefined) {
     if (!params.cloudBaseUrl || !params.cloudBaseUrl.trim()) {
       validatedBaseUrl = null;
-    } else if (params.adapterType === 'deye_cloud' || params.adapterType === 'victron_vrm') {
-      const check = validateVendorCloudUrl(params.adapterType, params.cloudBaseUrl);
+    } else if (CLOUD_POLLABLE_ADAPTERS.includes(params.adapterType as CloudVendorAdapter)) {
+      const mfrId = inferManufacturerIdFromAdapterType(params.adapterType);
+      const check = validateManufacturerCloudHost(mfrId, params.cloudBaseUrl);
       if (!check.ok) {
         throw new Error(`INVALID_CLOUD_URL: ${check.error}`);
       }
       validatedBaseUrl = check.baseUrl;
     } else {
-      throw new Error('INVALID_CLOUD_URL: cloud_base_url is only applicable to deye_cloud and victron_vrm adapters.');
+      throw new Error(
+        `INVALID_CLOUD_URL: cloud_base_url is only applicable to official cloud adapters (${CLOUD_POLLABLE_ADAPTERS.join(', ')}).`
+      );
     }
   }
 
@@ -741,14 +766,27 @@ export async function pollSingleIntegration(
     throw new Error('Telemetry integration not found.');
   }
 
-  if (integration.adapter_type !== 'deye_cloud' && integration.adapter_type !== 'victron_vrm') {
+  if (!CLOUD_POLLABLE_ADAPTERS.includes(integration.adapter_type as CloudVendorAdapter)) {
     return {
       integration_id: integration.id,
       adapter_type: integration.adapter_type,
       device_serial: integration.device_serial,
       status: 'SKIPPED_NOT_DUE',
       latency_ms: Date.now() - startedAt,
-      error: `Adapter "${integration.adapter_type}" receives push telemetry via MQTT rather than cloud polling.`,
+      error: `Adapter "${integration.adapter_type}" receives push telemetry via local MQTT/Modbus gateway rather than cloud polling.`,
+    };
+  }
+
+  const mfrId = inferManufacturerIdFromAdapterType(integration.adapter_type);
+  const circuitCheck = checkAdapterCircuitAllowed(mfrId, nowMs);
+  if (!circuitCheck.ok) {
+    return {
+      integration_id: integration.id,
+      adapter_type: integration.adapter_type,
+      device_serial: integration.device_serial,
+      status: 'ERROR',
+      latency_ms: Date.now() - startedAt,
+      error: circuitCheck.reason,
     };
   }
 
@@ -788,18 +826,41 @@ export async function pollSingleIntegration(
     }
   }
 
-  const fetched =
-    integration.adapter_type === 'deye_cloud'
-      ? await fetchDeyeCloudTelemetry({
-          deviceSerial: integration.device_serial,
-          configRow,
-          fetchImpl: opts?.fetchImpl,
-        })
-      : await fetchVictronVrmTelemetry({
-          deviceSerial: integration.device_serial,
-          configRow,
-          fetchImpl: opts?.fetchImpl,
-        });
+  let fetched:
+    | { ok: true; rawPayload: Record<string, unknown>; endpoint: string }
+    | { ok: false; unconfigured?: boolean; error: string };
+
+  if (integration.adapter_type === 'deye_cloud') {
+    fetched = await fetchDeyeCloudTelemetry({
+      deviceSerial: integration.device_serial,
+      configRow,
+      fetchImpl: opts?.fetchImpl,
+    });
+    if (fetched.ok) recordAdapterPollSuccess('deye', nowMs);
+    else if (!fetched.unconfigured) recordAdapterPollFailure('deye', fetched.error, { nowMs });
+  } else if (integration.adapter_type === 'victron_vrm') {
+    fetched = await fetchVictronVrmTelemetry({
+      deviceSerial: integration.device_serial,
+      configRow,
+      fetchImpl: opts?.fetchImpl,
+    });
+    if (fetched.ok) recordAdapterPollSuccess('victron', nowMs);
+    else if (!fetched.unconfigured) recordAdapterPollFailure('victron', fetched.error, { nowMs });
+  } else {
+    const ext = await pollExtendedManufacturerCloud({
+      tenantId: integration.tenant_id,
+      manufacturerId: mfrId,
+      deviceSerial: configRow?.vendor_device_sn?.trim() || integration.device_serial,
+      vendorSiteId: configRow?.vendor_site_id,
+      cloudBaseUrlOverride: configRow?.cloud_base_url,
+      inlineCredentials: decryptIntegrationCredentials(configRow),
+      fetchImpl: opts?.fetchImpl,
+    });
+    fetched =
+      ext.ok && ext.rawPayload
+        ? { ok: true, rawPayload: ext.rawPayload, endpoint: ext.endpoint || '' }
+        : { ok: false, unconfigured: ext.unconfigured, error: ext.error || 'Vendor cloud poll failed.' };
+  }
 
   if (!fetched.ok) {
     const statusKey = fetched.unconfigured ? 'UNCONFIGURED' : 'ERROR';
@@ -882,7 +943,7 @@ export async function pollDueIntegrations(opts?: {
       `SELECT ti.id, ti.polling_interval_sec, tc.poll_enabled, tc.last_polled_at, tc.next_poll_at
        FROM telemetry_integrations ti
        LEFT JOIN integration_transport_configs tc ON tc.integration_id = ti.id
-       WHERE ti.adapter_type IN ('deye_cloud', 'victron_vrm')
+       WHERE ti.adapter_type IN ('deye_cloud', 'victron_vrm', 'solis_cloud', 'growatt_cloud', 'huawei_fusionsolar', 'sungrow_isolarcloud')
          AND ti.status != 'paused'`
     )
     .all() as Array<{
@@ -967,7 +1028,10 @@ export function getCloudPollerStatus(): {
   total_polls_failed: number;
 } {
   const countRow = db
-    .prepare(`SELECT COUNT(*) as cnt FROM telemetry_integrations WHERE adapter_type IN ('deye_cloud', 'victron_vrm')`)
+    .prepare(
+      `SELECT COUNT(*) as cnt FROM telemetry_integrations
+       WHERE adapter_type IN ('deye_cloud', 'victron_vrm', 'solis_cloud', 'growatt_cloud', 'huawei_fusionsolar', 'sungrow_isolarcloud')`
+    )
     .get() as { cnt: number };
 
   return {

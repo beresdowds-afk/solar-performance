@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import { db, recordAuditEvent } from './db.ts';
 import { calculatePvExpectedOutput } from './engineering.ts';
+import {
+  EXTENDED_TELEMETRY_UNITS,
+  normalizeExtendedManufacturerPayload,
+  resolveAdapterManufacturerId,
+  type ExtendedNormalizedTelemetry,
+} from './manufacturers/adapterFramework.ts';
+import { recordNormalizedFaultEvent } from './manufacturers/faultEngine.ts';
 import { enqueueOrgAlertPushNotifications } from './webPush.ts';
 import type { AdapterType, TelemetryQualityFlag, UserRole } from './types.ts';
 
@@ -23,7 +30,8 @@ export interface CanonicalTelemetryInput {
 
 /**
  * TEL-001 / TEL-002: Vendor-Independent Canonical Telemetry Adapters
- * Maps vendor-specific payloads (Deye Cloud, Victron VRM, EMQX MQTT) to SI units.
+ * Preserves existing Deye Cloud, Victron VRM, and EMQX MQTT normalizers while
+ * extending canonical SI normalization to all 14 supported inverter manufacturers.
  */
 export function normalizeVendorPayload(
   adapterType: AdapterType,
@@ -32,74 +40,94 @@ export function normalizeVendorPayload(
   const ts = String(rawPayload.timestamp || rawPayload.ts || new Date().toISOString());
 
   if (adapterType === 'deye_cloud') {
-    // Deye Cloud reports PV1/PV2 watts, loadPower W, soc %, temp_dc C
-    const pv1W = Number(rawPayload.pv1PowerW ?? 0);
-    const pv2W = Number(rawPayload.pv2PowerW ?? 0);
-    const loadW = Number(rawPayload.loadPowerW ?? 0);
-    const gridW = Number(rawPayload.gridImportW ?? 0);
-    const batW = Number(rawPayload.batteryPowerW ?? 0);
+    const pv1W = rawPayload.pv1PowerW !== undefined ? Number(rawPayload.pv1PowerW) : null;
+    const pv2W = rawPayload.pv2PowerW !== undefined ? Number(rawPayload.pv2PowerW) : null;
+    const loadW = rawPayload.loadPowerW !== undefined ? Number(rawPayload.loadPowerW) : null;
+    const gridW = rawPayload.gridImportW !== undefined ? Number(rawPayload.gridImportW) : rawPayload.gridPowerW !== undefined ? Number(rawPayload.gridPowerW) : null;
+    const batW = rawPayload.batteryPowerW !== undefined ? Number(rawPayload.batteryPowerW) : null;
     return {
       timestamp: ts,
-      pv_kw: Number(((pv1W + pv2W) / 1000).toFixed(2)),
-      load_kw: Number((loadW / 1000).toFixed(2)),
+      pv_kw: pv1W !== null || pv2W !== null ? Number((((pv1W ?? 0) + (pv2W ?? 0)) / 1000).toFixed(2)) : null,
+      load_kw: loadW !== null ? Number((loadW / 1000).toFixed(2)) : null,
       battery_soc_pct: rawPayload.socPct !== undefined ? Number(rawPayload.socPct) : null,
-      battery_kw: Number((batW / 1000).toFixed(2)),
-      grid_kw: Number((gridW / 1000).toFixed(2)),
+      battery_kw: batW !== null ? Number((batW / 1000).toFixed(2)) : null,
+      grid_kw: gridW !== null ? Number((gridW / 1000).toFixed(2)) : null,
       irradiance_wm2: rawPayload.irradianceWm2 !== undefined ? Number(rawPayload.irradianceWm2) : null,
       ambient_temp_c: rawPayload.ambientTempC !== undefined ? Number(rawPayload.ambientTempC) : null,
       inverter_temp_c: rawPayload.radiatorTempC !== undefined ? Number(rawPayload.radiatorTempC) : null,
-      mppt1_v: rawPayload.pv1VoltageV !== undefined ? Number(rawPayload.pv1VoltageV) : null,
-      mppt1_a: rawPayload.pv1CurrentA !== undefined ? Number(rawPayload.pv1CurrentA) : null,
-      mppt2_v: rawPayload.pv2VoltageV !== undefined ? Number(rawPayload.pv2VoltageV) : null,
-      mppt2_a: rawPayload.pv2CurrentA !== undefined ? Number(rawPayload.pv2CurrentA) : null,
-      fault_code: rawPayload.alarmCode ? String(rawPayload.alarmCode) : null,
+      mppt1_v: rawPayload.pv1VoltageV !== undefined ? Number(rawPayload.pv1VoltageV) : rawPayload.mppt1VoltageV !== undefined ? Number(rawPayload.mppt1VoltageV) : null,
+      mppt1_a: rawPayload.pv1CurrentA !== undefined ? Number(rawPayload.pv1CurrentA) : rawPayload.mppt1CurrentA !== undefined ? Number(rawPayload.mppt1CurrentA) : null,
+      mppt2_v: rawPayload.pv2VoltageV !== undefined ? Number(rawPayload.pv2VoltageV) : rawPayload.mppt2VoltageV !== undefined ? Number(rawPayload.mppt2VoltageV) : null,
+      mppt2_a: rawPayload.pv2CurrentA !== undefined ? Number(rawPayload.pv2CurrentA) : rawPayload.mppt2CurrentA !== undefined ? Number(rawPayload.mppt2CurrentA) : null,
+      fault_code: rawPayload.alarmCode ? String(rawPayload.alarmCode) : rawPayload.faultCode ? String(rawPayload.faultCode) : null,
     };
   }
 
   if (adapterType === 'victron_vrm') {
-    // Victron VRM / VE.Bus register format
-    const pvW = Number(rawPayload.pv_yield_w ?? 0);
-    const acOutW = Number(rawPayload.ac_consumption_w ?? 0);
-    const acInW = Number(rawPayload.grid_in_w ?? 0);
+    const pvW = rawPayload.pv_yield_w !== undefined ? Number(rawPayload.pv_yield_w) : null;
+    const acOutW = rawPayload.ac_consumption_w !== undefined ? Number(rawPayload.ac_consumption_w) : null;
+    const acInW = rawPayload.grid_in_w !== undefined ? Number(rawPayload.grid_in_w) : rawPayload.grid_power_w !== undefined ? Number(rawPayload.grid_power_w) : null;
+    const batW = rawPayload.bat_power_w !== undefined ? Number(rawPayload.bat_power_w) : rawPayload.battery_power_w !== undefined ? Number(rawPayload.battery_power_w) : null;
     return {
       timestamp: ts,
-      pv_kw: Number((pvW / 1000).toFixed(2)),
-      load_kw: Number((acOutW / 1000).toFixed(2)),
+      pv_kw: pvW !== null ? Number((pvW / 1000).toFixed(2)) : null,
+      load_kw: acOutW !== null ? Number((acOutW / 1000).toFixed(2)) : null,
       battery_soc_pct: rawPayload.bms_soc !== undefined ? Number(rawPayload.bms_soc) : null,
-      battery_kw: rawPayload.bat_power_w !== undefined ? Number((Number(rawPayload.bat_power_w) / 1000).toFixed(2)) : null,
-      grid_kw: Number((acInW / 1000).toFixed(2)),
+      battery_kw: batW !== null ? Number((batW / 1000).toFixed(2)) : null,
+      grid_kw: acInW !== null ? Number((acInW / 1000).toFixed(2)) : null,
       irradiance_wm2: rawPayload.poa_wm2 !== undefined ? Number(rawPayload.poa_wm2) : null,
       ambient_temp_c: rawPayload.amb_c !== undefined ? Number(rawPayload.amb_c) : null,
       inverter_temp_c: rawPayload.vebus_temp_c !== undefined ? Number(rawPayload.vebus_temp_c) : null,
-      mppt1_v: rawPayload.mppt_v !== undefined ? Number(rawPayload.mppt_v) : null,
-      mppt1_a: rawPayload.mppt_a !== undefined ? Number(rawPayload.mppt_a) : null,
+      mppt1_v: rawPayload.mppt_v !== undefined ? Number(rawPayload.mppt_v) : rawPayload.mppt1_v !== undefined ? Number(rawPayload.mppt1_v) : null,
+      mppt1_a: rawPayload.mppt_a !== undefined ? Number(rawPayload.mppt_a) : rawPayload.mppt1_a !== undefined ? Number(rawPayload.mppt1_a) : null,
       mppt2_v: null,
       mppt2_a: null,
-      fault_code: rawPayload.vebus_error ? String(rawPayload.vebus_error) : null,
+      fault_code: rawPayload.vebus_error ? String(rawPayload.vebus_error) : rawPayload.vebus_fault ? String(rawPayload.vebus_fault) : null,
     };
   }
 
-  // Canonical EMQX MQTT / Smart Meter JSON
+  if (adapterType === 'mqtt_gateway' || adapterType === 'smart_meter') {
+    return {
+      timestamp: ts,
+      pv_kw: rawPayload.pv_kw !== undefined ? Number(rawPayload.pv_kw) : null,
+      load_kw: rawPayload.load_kw !== undefined ? Number(rawPayload.load_kw) : null,
+      battery_soc_pct: rawPayload.battery_soc_pct !== undefined ? Number(rawPayload.battery_soc_pct) : null,
+      battery_kw: rawPayload.battery_kw !== undefined ? Number(rawPayload.battery_kw) : null,
+      grid_kw: rawPayload.grid_kw !== undefined ? Number(rawPayload.grid_kw) : null,
+      irradiance_wm2: rawPayload.irradiance_wm2 !== undefined ? Number(rawPayload.irradiance_wm2) : null,
+      ambient_temp_c: rawPayload.ambient_temp_c !== undefined ? Number(rawPayload.ambient_temp_c) : null,
+      inverter_temp_c: rawPayload.inverter_temp_c !== undefined ? Number(rawPayload.inverter_temp_c) : null,
+      mppt1_v: rawPayload.mppt1_v !== undefined ? Number(rawPayload.mppt1_v) : null,
+      mppt1_a: rawPayload.mppt1_a !== undefined ? Number(rawPayload.mppt1_a) : null,
+      mppt2_v: rawPayload.mppt2_v !== undefined ? Number(rawPayload.mppt2_v) : null,
+      mppt2_a: rawPayload.mppt2_a !== undefined ? Number(rawPayload.mppt2_a) : null,
+      fault_code: rawPayload.fault_code ? String(rawPayload.fault_code) : null,
+    };
+  }
+
+  // Unified multi-manufacturer normalizer for all 14 brands
+  const ext = normalizeExtendedManufacturerPayload(adapterType, rawPayload);
   return {
-    timestamp: ts,
-    pv_kw: rawPayload.pv_kw !== undefined ? Number(rawPayload.pv_kw) : null,
-    load_kw: rawPayload.load_kw !== undefined ? Number(rawPayload.load_kw) : null,
-    battery_soc_pct: rawPayload.battery_soc_pct !== undefined ? Number(rawPayload.battery_soc_pct) : null,
-    battery_kw: rawPayload.battery_kw !== undefined ? Number(rawPayload.battery_kw) : null,
-    grid_kw: rawPayload.grid_kw !== undefined ? Number(rawPayload.grid_kw) : null,
-    irradiance_wm2: rawPayload.irradiance_wm2 !== undefined ? Number(rawPayload.irradiance_wm2) : null,
-    ambient_temp_c: rawPayload.ambient_temp_c !== undefined ? Number(rawPayload.ambient_temp_c) : null,
-    inverter_temp_c: rawPayload.inverter_temp_c !== undefined ? Number(rawPayload.inverter_temp_c) : null,
-    mppt1_v: rawPayload.mppt1_v !== undefined ? Number(rawPayload.mppt1_v) : null,
-    mppt1_a: rawPayload.mppt1_a !== undefined ? Number(rawPayload.mppt1_a) : null,
-    mppt2_v: rawPayload.mppt2_v !== undefined ? Number(rawPayload.mppt2_v) : null,
-    mppt2_a: rawPayload.mppt2_a !== undefined ? Number(rawPayload.mppt2_a) : null,
-    fault_code: rawPayload.fault_code ? String(rawPayload.fault_code) : null,
+    timestamp: ext.source_timestamp,
+    pv_kw: ext.pv_power_kw,
+    load_kw: ext.ac_output_power_kw,
+    battery_soc_pct: ext.battery_soc_pct,
+    battery_kw: ext.battery_power_kw,
+    grid_kw: ext.grid_power_kw,
+    irradiance_wm2: ext.irradiance_wm2,
+    ambient_temp_c: ext.ambient_temp_c,
+    inverter_temp_c: ext.inverter_temp_c,
+    mppt1_v: ext.mppt1_v,
+    mppt1_a: ext.mppt1_a,
+    mppt2_v: ext.mppt2_v,
+    mppt2_a: ext.mppt2_a,
+    fault_code: ext.fault_code,
   };
 }
 
 /**
- * TEL-003 & TEL-005: Authenticate Integration, Enforce MQTT Topic ACL, Score Quality & Raise Alerts
+ * TEL-003 & TEL-005: Authenticate Integration, Enforce MQTT Topic ACL, Deduplicate,
+ * Persist Canonical + Extended Telemetry, Interpret Multi-Manufacturer Faults & Raise Alerts
  */
 export function ingestAdapterTelemetry(params: {
   tenantId: string;
@@ -113,7 +141,11 @@ export function ingestAdapterTelemetry(params: {
   quality_flag: TelemetryQualityFlag;
   quality_notes: string[];
   normalized: CanonicalTelemetryInput;
+  extended: ExtendedNormalizedTelemetry;
   alerts_raised: string[];
+  fault_event_id?: string | null;
+  duplicate?: boolean;
+  out_of_order?: boolean;
 } {
   const integration = db
     .prepare('SELECT * FROM telemetry_integrations WHERE id = ? AND tenant_id = ?')
@@ -127,6 +159,7 @@ export function ingestAdapterTelemetry(params: {
         mqtt_topic_acl: string;
         credential_fingerprint: string;
         freshness_sla_sec: number;
+        last_seen_at: string | null;
       }
     | undefined;
 
@@ -162,15 +195,81 @@ export function ingestAdapterTelemetry(params: {
     .get(integration.installation_id) as { installed_capacity_kwp: number; system_derate_factor: number };
 
   const normalized = normalizeVendorPayload(integration.adapter_type, params.rawPayload);
+  const extended = normalizeExtendedManufacturerPayload(integration.adapter_type, params.rawPayload);
 
-  // TEL-005: Quality, Freshness, Clock Drift & Physical Outlier Evaluation
-  const qualityNotes: string[] = [];
-  let qualityFlag: TelemetryQualityFlag = 'valid';
+  // Resolve linked comm hardware & exact inverter asset if registered
+  const commHw = db
+    .prepare(
+      `SELECT id, inverter_asset_id, manufacturer_id FROM comm_hardware_devices
+       WHERE integration_id = ? AND tenant_id = ? LIMIT 1`
+    )
+    .get(integration.id, params.tenantId) as
+    | { id: string; inverter_asset_id: string | null; manufacturer_id: string }
+    | undefined;
 
+  const inverterAsset = commHw?.inverter_asset_id
+    ? (db
+        .prepare('SELECT id, manufacturer_id, model_number FROM inverter_assets WHERE id = ?')
+        .get(commHw.inverter_asset_id) as { id: string; manufacturer_id: string; model_number: string } | undefined)
+    : (db
+        .prepare('SELECT id, manufacturer_id, model_number FROM inverter_assets WHERE installation_id = ? AND tenant_id = ? LIMIT 1')
+        .get(integration.installation_id, params.tenantId) as
+        | { id: string; manufacturer_id: string; model_number: string }
+        | undefined);
+
+  const manufacturerId = resolveAdapterManufacturerId(
+    integration.adapter_type,
+    commHw?.manufacturer_id || inverterAsset?.manufacturer_id || null
+  );
+
+  // Validate ISO-8601 source timestamp
   const parsedMs = new Date(normalized.timestamp).getTime();
   if (Number.isNaN(parsedMs)) {
     throw new Error('INVALID_TIMESTAMP: Telemetry timestamp is not valid ISO-8601.');
   }
+
+  // Deduplication check: same integration + source_timestamp + canonical payload hash
+  const payloadHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(params.rawPayload))
+    .digest('hex')
+    .slice(0, 24);
+
+  const existingDup = db
+    .prepare(
+      `SELECT id FROM telemetry_extended_records
+       WHERE integration_id = ? AND source_timestamp = ? AND payload_hash = ?
+       LIMIT 1`
+    )
+    .get(integration.id, normalized.timestamp, payloadHash) as { id: string } | undefined;
+
+  if (existingDup) {
+    return {
+      quality_flag: 'valid',
+      quality_notes: ['Duplicate telemetry packet suppressed cleanly.'],
+      normalized,
+      extended,
+      alerts_raised: [],
+      duplicate: true,
+    };
+  }
+
+  // TEL-005: Quality, Freshness, Clock Drift, Out-of-order & Physical Outlier Evaluation
+  const qualityNotes: string[] = [];
+  let qualityFlag: TelemetryQualityFlag = 'valid';
+  let outOfOrder = false;
+
+  const lastExt = db
+    .prepare(
+      `SELECT source_timestamp FROM telemetry_extended_records
+       WHERE integration_id = ? ORDER BY source_timestamp DESC LIMIT 1`
+    )
+    .get(integration.id) as { source_timestamp: string } | undefined;
+  if (lastExt && parsedMs < new Date(lastExt.source_timestamp).getTime()) {
+    outOfOrder = true;
+    qualityNotes.push(`Out-of-order packet (${normalized.timestamp} precedes latest ${lastExt.source_timestamp}).`);
+  }
+
   const driftSec = Math.abs(Date.now() - parsedMs) / 1000;
   if (driftSec > integration.freshness_sla_sec) {
     qualityFlag = 'stale';
@@ -221,8 +320,36 @@ export function ingestAdapterTelemetry(params: {
     qualityFlag
   );
 
-  // Update integration heartbeat
+  // Persist extended multi-manufacturer telemetry record preserving raw payload & hardware identity
   const nowIso = new Date().toISOString();
+  const extId = `telext_${crypto.randomUUID().slice(0, 12)}`;
+  db.prepare(
+    `INSERT INTO telemetry_extended_records (
+      id, tenant_id, installation_id, integration_id, inverter_asset_id, manufacturer_id, model_number,
+      comm_hardware_id, source_provider, source_timestamp, ingested_at, data_quality, communication_status,
+      measurements_json, units_json, raw_payload_json, payload_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    extId,
+    params.tenantId,
+    integration.installation_id,
+    integration.id,
+    inverterAsset?.id ?? null,
+    manufacturerId,
+    inverterAsset?.model_number ?? null,
+    commHw?.id ?? null,
+    integration.adapter_type,
+    normalized.timestamp,
+    nowIso,
+    qualityFlag,
+    qualityFlag === 'stale' ? 'delayed' : 'live',
+    JSON.stringify(extended),
+    JSON.stringify(EXTENDED_TELEMETRY_UNITS),
+    JSON.stringify(params.rawPayload),
+    payloadHash
+  );
+
+  // Update integration and comm hardware heartbeat
   db.prepare(
     `UPDATE telemetry_integrations SET last_seen_at = ?, status = ?, quality_summary = ? WHERE id = ?`
   ).run(
@@ -231,9 +358,16 @@ export function ingestAdapterTelemetry(params: {
     qualityNotes.length > 0 ? qualityNotes.join(' ') : 'Canonical ingestion valid within freshness SLA.',
     integration.id
   );
+  if (commHw) {
+    db.prepare(
+      `UPDATE comm_hardware_devices SET connection_status = ?, last_communication_at = ?, updated_at = ? WHERE id = ?`
+    ).run(qualityFlag === 'stale' ? 'degraded' : 'online', nowIso, nowIso, commHw.id);
+  }
 
-  // Automatic Telemetry Alert Detection (TEL-005)
+  // Automatic Telemetry Alert Detection (TEL-005) + Multi-Manufacturer Fault Intelligence
   const alertsRaised: string[] = [];
+  let faultEventId: string | null = null;
+
   const createAlert = (
     alertType: string,
     severity: 'critical' | 'warning',
@@ -250,7 +384,6 @@ export function ingestAdapterTelemetry(params: {
     ).run(alertId, params.tenantId, integration.installation_id, alertType, severity, metric, observed, threshold, msg, nowIso);
     alertsRaised.push(alertId);
 
-    // Enqueue encrypted VAPID Web Push alert for subscribed members of this organisation
     try {
       enqueueOrgAlertPushNotifications({
         tenantId: params.tenantId,
@@ -295,13 +428,25 @@ export function ingestAdapterTelemetry(params: {
   }
 
   if (normalized.fault_code) {
+    const faultRec = recordNormalizedFaultEvent({
+      tenantId: params.tenantId,
+      installationId: integration.installation_id,
+      inverterAssetId: inverterAsset?.id ?? null,
+      integrationId: integration.id,
+      manufacturerId,
+      faultCode: normalized.fault_code,
+      rawDescription: extended.fault_description,
+      occurredAt: normalized.timestamp,
+    });
+    faultEventId = faultRec.id;
+
     createAlert(
       'DEVICE_FAULT_CODE',
-      'critical',
+      faultRec.interpretedFault.severity === 'critical' ? 'critical' : 'warning',
       'fault_code',
-      normalized.fault_code,
+      `${normalized.fault_code} (${faultRec.interpretedFault.normalized_category})`,
       'None',
-      `Inverter reported fault code ${normalized.fault_code} via ${integration.adapter_type}.`
+      `${faultRec.interpretedFault.original_description} — ${faultRec.interpretedFault.recommended_action}`
     );
   }
 
@@ -312,13 +457,24 @@ export function ingestAdapterTelemetry(params: {
     action: 'TELEMETRY_ADAPTER_INGESTED',
     resource_type: 'telemetry_integration',
     resource_id: integration.id,
-    details: { adapter: integration.adapter_type, quality_flag: qualityFlag, alerts_raised: alertsRaised },
+    details: {
+      adapter: integration.adapter_type,
+      manufacturer_id: manufacturerId,
+      quality_flag: qualityFlag,
+      out_of_order: outOfOrder,
+      alerts_raised: alertsRaised,
+      fault_event_id: faultEventId,
+    },
   });
 
   return {
     quality_flag: qualityFlag,
     quality_notes: qualityNotes,
     normalized,
+    extended,
     alerts_raised: alertsRaised,
+    fault_event_id: faultEventId,
+    duplicate: false,
+    out_of_order: outOfOrder,
   };
 }

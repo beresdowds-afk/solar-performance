@@ -7,8 +7,14 @@ import {
   resolveDeyeCloudConfig,
   resolveVictronVrmConfig,
 } from './inverterCloudPoller.ts';
+import { recordAdapterCommandMetrics } from './manufacturers/adapterFramework.ts';
+import {
+  getManufacturerDefinition,
+  inferManufacturerIdFromAdapterType,
+  type ControlCapabilityTier,
+} from './manufacturers/registry.ts';
 import { publishMqttCommand, type MqttPublishResult } from './mqttBrokerClient.ts';
-import type { UserRole } from './types.ts';
+import type { ManufacturerId, UserRole } from './types.ts';
 
 export interface RemoteParameterSpec {
   min: number;
@@ -95,9 +101,45 @@ export interface RemoteCommandDispatchRow {
   dispatched_at: string;
 }
 
+export type CommandLifecycleStage =
+  | 'REQUESTED'
+  | 'VALIDATED'
+  | 'AUTHORIZED'
+  | 'SUBMITTED'
+  | 'PROVIDER_ACCEPTED'
+  | 'PROVIDER_REJECTED'
+  | 'INVERTER_ACKNOWLEDGED'
+  | 'AWAITING_VERIFICATION'
+  | 'VERIFIED_SUCCESS'
+  | 'VERIFIED_MISMATCH'
+  | 'INDETERMINATE';
+
+export interface CommandVerificationRow {
+  id: string;
+  command_id: string;
+  dispatch_id: string | null;
+  tenant_id: string;
+  installation_id: string;
+  manufacturer_id: string | null;
+  lifecycle_stage: CommandLifecycleStage;
+  verification_status: 'PENDING' | 'VERIFIED_SUCCESS' | 'VERIFIED_MISMATCH' | 'FAILED' | 'INDETERMINATE';
+  parameter_name: string;
+  original_value: string | null;
+  requested_value: string;
+  observed_value: string | null;
+  verification_source: string | null;
+  verification_notes: string | null;
+  checked_by: string;
+  checked_at: string;
+}
+
 export interface HardwareDispatchOutcome {
   delivered: boolean;
   delivery_status: 'ACKNOWLEDGED' | 'SENT' | 'FAILED' | 'UNCONFIGURED';
+  lifecycle_stage: CommandLifecycleStage;
+  verification_status: 'PENDING' | 'VERIFIED_SUCCESS' | 'VERIFIED_MISMATCH' | 'FAILED' | 'INDETERMINATE';
+  manufacturer_id: ManufacturerId | null;
+  control_tier: ControlCapabilityTier | 'unknown';
   transport: 'mqtt_modbus' | 'deye_cloud' | 'victron_vrm' | 'unconfigured_transport';
   target_endpoint: string;
   modbus_unit_id: number;
@@ -110,6 +152,8 @@ export interface HardwareDispatchOutcome {
   error: string | null;
   dispatch_id: string;
   strict_rejected?: boolean;
+  capability_rejected?: boolean;
+  duplicate_prevented?: boolean;
 }
 
 type FetchFn = typeof fetch;
@@ -125,9 +169,6 @@ export function isHardwareDispatchStrict(): boolean {
   return isProduction();
 }
 
-/**
- * Computes standard Modbus RTU CRC-16 (polynomial 0xA001, initial 0xFFFF, little-endian byte order).
- */
 export function computeModbusCrc16(bytes: Uint8Array): [number, number] {
   let crc = 0xffff;
   for (let i = 0; i < bytes.length; i++) {
@@ -143,9 +184,6 @@ export function computeModbusCrc16(bytes: Uint8Array): [number, number] {
   return [crc & 0xff, (crc >>> 8) & 0xff];
 }
 
-/**
- * Encodes a wire-ready Modbus RTU Function Code 06 (Write Single Holding Register) frame in hex.
- */
 export function buildModbusWriteSingleRegisterFrame(params: {
   unitId: number;
   registerAddress: number;
@@ -218,6 +256,150 @@ export function listCommandDispatches(commandIds: string[]): Map<string, RemoteC
   return map;
 }
 
+export function listCommandVerifications(commandIds: string[]): Map<string, CommandVerificationRow[]> {
+  const map = new Map<string, CommandVerificationRow[]>();
+  if (commandIds.length === 0) return map;
+  const placeholders = commandIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT * FROM command_state_verifications
+       WHERE command_id IN (${placeholders})
+       ORDER BY checked_at DESC`
+    )
+    .all(...commandIds) as unknown as CommandVerificationRow[];
+
+  for (const row of rows) {
+    const arr = map.get(row.command_id) || [];
+    arr.push(row);
+    map.set(row.command_id, arr);
+  }
+  return map;
+}
+
+export function resolveInstallationControlCapabilities(tenantId: string, installationId: string): {
+  manufacturerId: ManufacturerId | null;
+  controlTier: ControlCapabilityTier | 'unknown';
+  supportsControl: boolean;
+  supportedParameters: string[];
+  reason: string;
+} {
+  const invAsset = db
+    .prepare(
+      `SELECT manufacturer_id, model_number FROM inverter_assets
+       WHERE tenant_id = ? AND installation_id = ? AND status = 'active'
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(tenantId, installationId) as { manufacturer_id: ManufacturerId; model_number: string } | undefined;
+
+  const integration = db
+    .prepare(
+      `SELECT adapter_type FROM telemetry_integrations
+       WHERE tenant_id = ? AND installation_id = ? AND status != 'paused'
+       ORDER BY CASE WHEN status = 'connected' THEN 0 ELSE 1 END, created_at DESC LIMIT 1`
+    )
+    .get(tenantId, installationId) as { adapter_type: string } | undefined;
+
+  const mfrId = invAsset?.manufacturer_id || (integration ? inferManufacturerIdFromAdapterType(integration.adapter_type) : null);
+  if (!mfrId) {
+    return {
+      manufacturerId: null,
+      controlTier: 'unknown',
+      supportsControl: false,
+      supportedParameters: [],
+      reason: 'No registered inverter asset or telemetry integration found for this installation.',
+    };
+  }
+
+  const def = getManufacturerDefinition(mfrId);
+  if (!def) {
+    return {
+      manufacturerId: mfrId,
+      controlTier: 'unknown',
+      supportsControl: false,
+      supportedParameters: [],
+      reason: `Manufacturer "${mfrId}" is not present in the manufacturer registry.`,
+    };
+  }
+
+  const supportsControl =
+    def.control_tier !== 'monitoring_only' &&
+    def.control_tier !== 'read_only_local' &&
+    def.control_capabilities.length > 0;
+
+  return {
+    manufacturerId: def.id,
+    controlTier: def.control_tier,
+    supportsControl,
+    supportedParameters: def.control_capabilities,
+    reason: !supportsControl
+      ? `${def.name} is classified as "${def.control_tier}" and does not support remote parameter writes.`
+      : `${def.name} supports [${def.control_capabilities.join(', ')}] via ${def.control_tier}.`,
+  };
+}
+
+function recordVerificationEntry(params: {
+  commandId: string;
+  dispatchId: string | null;
+  tenantId: string;
+  installationId: string;
+  manufacturerId: string | null;
+  lifecycleStage: CommandLifecycleStage;
+  verificationStatus: CommandVerificationRow['verification_status'];
+  parameterName: string;
+  originalValue: string | null;
+  requestedValue: string;
+  observedValue: string | null;
+  verificationSource: string | null;
+  verificationNotes: string;
+  checkedBy: string;
+}): CommandVerificationRow {
+  const id = `ver_${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO command_state_verifications (
+      id, command_id, dispatch_id, tenant_id, installation_id, manufacturer_id,
+      lifecycle_stage, verification_status, parameter_name, original_value, requested_value,
+      observed_value, verification_source, verification_notes, checked_by, checked_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    params.commandId,
+    params.dispatchId,
+    params.tenantId,
+    params.installationId,
+    params.manufacturerId,
+    params.lifecycleStage,
+    params.verificationStatus,
+    params.parameterName,
+    params.originalValue,
+    params.requestedValue,
+    params.observedValue,
+    params.verificationSource,
+    params.verificationNotes,
+    params.checkedBy,
+    now
+  );
+
+  return {
+    id,
+    command_id: params.commandId,
+    dispatch_id: params.dispatchId,
+    tenant_id: params.tenantId,
+    installation_id: params.installationId,
+    manufacturer_id: params.manufacturerId,
+    lifecycle_stage: params.lifecycleStage,
+    verification_status: params.verificationStatus,
+    parameter_name: params.parameterName,
+    original_value: params.originalValue,
+    requested_value: params.requestedValue,
+    observed_value: params.observedValue,
+    verification_source: params.verificationSource,
+    verification_notes: params.verificationNotes,
+    checked_by: params.checkedBy,
+    checked_at: now,
+  };
+}
+
 export async function dispatchRemoteCommandToHardware(params: {
   command: RemoteCommandRecord;
   action: 'execute' | 'rollback';
@@ -242,6 +424,118 @@ export async function dispatchRemoteCommandToHardware(params: {
     throw new Error(
       `L2_BOUNDS_VIOLATION: Target value ${targetValueStr}${spec.unit} for "${params.command.parameter_name}" is outside [${spec.min}${spec.unit}, ${spec.max}${spec.unit}].`
     );
+  }
+
+  // Duplicate dispatch prevention: do not repeat already acknowledged/sent action for the same command
+  const existingSuccess = db
+    .prepare(
+      `SELECT id, transport, target_endpoint, modbus_unit_id, modbus_function_code, modbus_register, delivery_status, http_status
+       FROM remote_command_dispatches
+       WHERE command_id = ? AND action = ? AND delivery_status IN ('ACKNOWLEDGED', 'SENT')
+       ORDER BY dispatched_at DESC LIMIT 1`
+    )
+    .get(params.command.id, params.action) as
+    | {
+        id: string;
+        transport: HardwareDispatchOutcome['transport'];
+        target_endpoint: string;
+        modbus_unit_id: number | null;
+        modbus_function_code: number | null;
+        modbus_register: number | null;
+        delivery_status: 'ACKNOWLEDGED' | 'SENT';
+        http_status: number | null;
+      }
+    | undefined;
+
+  const caps = resolveInstallationControlCapabilities(params.command.tenant_id, params.command.installation_id);
+
+  if (existingSuccess) {
+    const frame = buildModbusWriteSingleRegisterFrame({
+      unitId: existingSuccess.modbus_unit_id ?? 1,
+      registerAddress: spec.modbus_register,
+      rawValue: numericValue * spec.modbus_scale,
+    });
+    return {
+      delivered: true,
+      delivery_status: existingSuccess.delivery_status,
+      lifecycle_stage: 'AWAITING_VERIFICATION',
+      verification_status: 'PENDING',
+      manufacturer_id: caps.manufacturerId,
+      control_tier: caps.controlTier,
+      transport: existingSuccess.transport,
+      target_endpoint: existingSuccess.target_endpoint,
+      modbus_unit_id: existingSuccess.modbus_unit_id ?? 1,
+      modbus_function_code: existingSuccess.modbus_function_code ?? spec.modbus_function_code,
+      modbus_register: existingSuccess.modbus_register ?? spec.modbus_register,
+      modbus_rtu_frame_hex: frame.frameHex,
+      applied_value: targetValueStr,
+      http_status: existingSuccess.http_status,
+      latency_ms: 0,
+      error: null,
+      dispatch_id: existingSuccess.id,
+      duplicate_prevented: true,
+    };
+  }
+
+  // Capability-aware authorization (Section 10): reject monitoring-only / read-only / unsupported parameters
+  if (
+    caps.manufacturerId &&
+    (caps.controlTier === 'monitoring_only' ||
+      caps.controlTier === 'read_only_local' ||
+      !caps.supportedParameters.includes(params.command.parameter_name))
+  ) {
+    const dispatchId = `dsp_${crypto.randomUUID().slice(0, 12)}`;
+    const frame = buildModbusWriteSingleRegisterFrame({
+      unitId: 1,
+      registerAddress: spec.modbus_register,
+      rawValue: numericValue * spec.modbus_scale,
+    });
+    const capError = `CAPABILITY_NOT_SUPPORTED: ${caps.reason}`;
+    recordVerificationEntry({
+      commandId: params.command.id,
+      dispatchId,
+      tenantId: params.command.tenant_id,
+      installationId: params.command.installation_id,
+      manufacturerId: caps.manufacturerId,
+      lifecycleStage: 'PROVIDER_REJECTED',
+      verificationStatus: 'FAILED',
+      parameterName: params.command.parameter_name,
+      originalValue: params.command.current_value,
+      requestedValue: targetValueStr,
+      observedValue: null,
+      verificationSource: 'capability_gate',
+      verificationNotes: capError,
+      checkedBy: params.actorUserId,
+    });
+    recordAuditEvent({
+      tenant_id: params.command.tenant_id,
+      actor_user_id: params.actorUserId,
+      actor_role: params.actorRole,
+      action: 'REMOTE_COMMAND_CAPABILITY_BLOCKED',
+      resource_type: 'remote_command',
+      resource_id: params.command.id,
+      details: { manufacturer_id: caps.manufacturerId, control_tier: caps.controlTier, parameter: params.command.parameter_name },
+    });
+    return {
+      delivered: false,
+      delivery_status: 'FAILED',
+      lifecycle_stage: 'PROVIDER_REJECTED',
+      verification_status: 'FAILED',
+      manufacturer_id: caps.manufacturerId,
+      control_tier: caps.controlTier,
+      transport: 'unconfigured_transport',
+      target_endpoint: 'blocked://unsupported-device-capability',
+      modbus_unit_id: 1,
+      modbus_function_code: spec.modbus_function_code,
+      modbus_register: spec.modbus_register,
+      modbus_rtu_frame_hex: frame.frameHex,
+      applied_value: targetValueStr,
+      http_status: 400,
+      latency_ms: Date.now() - startedAt,
+      error: capError,
+      dispatch_id: dispatchId,
+      capability_rejected: true,
+    };
   }
 
   // Resolve active telemetry integration for this installation
@@ -403,7 +697,7 @@ export async function dispatchRemoteCommandToHardware(params: {
       }
     }
   } else {
-    // mqtt_gateway / smart_meter -> Modbus RTU over EMQX MQTT QoS 1
+    // Authorized local Modbus RTU over MQTT QoS 1
     transport = 'mqtt_modbus';
     const commandTopic = deriveMqttCommandTopic(integration.mqtt_topic_acl, configRow?.mqtt_command_topic ?? null);
     targetEndpoint = `mqtt://${commandTopic}`;
@@ -471,37 +765,78 @@ export async function dispatchRemoteCommandToHardware(params: {
     now
   );
 
+  const delivered = deliveryStatus === 'ACKNOWLEDGED' || deliveryStatus === 'SENT';
+  // Requirement Section 11: Provider HTTP 200 / MQTT PUBACK does NOT establish physical state change!
+  // Always enter AWAITING_VERIFICATION until physical parameter state is independently re-read.
+  const lifecycleStage: CommandLifecycleStage = delivered
+    ? 'AWAITING_VERIFICATION'
+    : deliveryStatus === 'FAILED'
+      ? 'PROVIDER_REJECTED'
+      : 'AUTHORIZED';
+  const verificationStatus: HardwareDispatchOutcome['verification_status'] = delivered
+    ? 'PENDING'
+    : deliveryStatus === 'FAILED'
+      ? 'FAILED'
+      : 'INDETERMINATE';
+
+  recordVerificationEntry({
+    commandId: params.command.id,
+    dispatchId,
+    tenantId: params.command.tenant_id,
+    installationId: params.command.installation_id,
+    manufacturerId: caps.manufacturerId,
+    lifecycleStage,
+    verificationStatus,
+    parameterName: params.command.parameter_name,
+    originalValue: params.command.current_value,
+    requestedValue: targetValueStr,
+    observedValue: null,
+    verificationSource: transport,
+    verificationNotes: delivered
+      ? `Submitted via ${transport} (${deliveryStatus}). Awaiting independent physical parameter re-read verification.`
+      : errorMessage || 'Hardware transport unconfigured; physical state unchanged.',
+    checkedBy: params.actorUserId,
+  });
+
+  if (caps.manufacturerId && delivered) {
+    recordAdapterCommandMetrics(caps.manufacturerId, false);
+  }
+
   recordAuditEvent({
     tenant_id: params.command.tenant_id,
     actor_user_id: params.actorUserId,
     actor_role: params.actorRole,
-    action:
-      deliveryStatus === 'ACKNOWLEDGED' || deliveryStatus === 'SENT'
-        ? params.action === 'rollback'
-          ? 'REMOTE_COMMAND_HARDWARE_ROLLED_BACK'
-          : 'REMOTE_COMMAND_HARDWARE_DISPATCHED'
-        : 'REMOTE_COMMAND_HARDWARE_DISPATCH_INCOMPLETE',
+    action: delivered
+      ? params.action === 'rollback'
+        ? 'REMOTE_COMMAND_HARDWARE_ROLLED_BACK'
+        : 'REMOTE_COMMAND_HARDWARE_DISPATCHED'
+      : 'REMOTE_COMMAND_HARDWARE_DISPATCH_INCOMPLETE',
     resource_type: 'remote_command',
     resource_id: params.command.id,
     details: {
       dispatch_id: dispatchId,
       action: params.action,
+      manufacturer_id: caps.manufacturerId,
       transport,
       target_endpoint: targetEndpoint,
       modbus_register: spec.modbus_register,
-      modbus_function_code: spec.modbus_function_code,
       applied_value: targetValueStr,
       delivery_status: deliveryStatus,
+      lifecycle_stage: lifecycleStage,
+      verification_status: verificationStatus,
       http_status: httpStatus,
       latency_ms: latencyMs,
       error: errorMessage,
     },
   });
 
-  const delivered = deliveryStatus === 'ACKNOWLEDGED' || deliveryStatus === 'SENT';
   return {
     delivered,
     delivery_status: deliveryStatus,
+    lifecycle_stage: lifecycleStage,
+    verification_status: verificationStatus,
+    manufacturer_id: caps.manufacturerId,
+    control_tier: caps.controlTier,
     transport,
     target_endpoint: targetEndpoint,
     modbus_unit_id: modbusUnitId,
@@ -515,4 +850,148 @@ export async function dispatchRemoteCommandToHardware(params: {
     dispatch_id: dispatchId,
     strict_rejected: deliveryStatus === 'UNCONFIGURED' && isHardwareDispatchStrict(),
   };
+}
+
+/**
+ * Section 11: Independent Physical State Verification.
+ * Re-reads the affected inverter parameter after dispatch and compares observed vs requested value.
+ * Never reports VERIFIED_SUCCESS unless an independent post-execution readback matches the requested value.
+ */
+export async function verifyRemoteCommandPhysicalState(params: {
+  command: RemoteCommandRecord;
+  actorUserId: string;
+  actorRole: UserRole;
+  readParameterImpl?: (parameterName: string) => Promise<{ observedValue: string | number | null; source: string }>;
+}): Promise<CommandVerificationRow> {
+  const latestDispatch = db
+    .prepare(
+      `SELECT id, action, applied_value, delivery_status, dispatched_at
+       FROM remote_command_dispatches
+       WHERE command_id = ?
+       ORDER BY dispatched_at DESC LIMIT 1`
+    )
+    .get(params.command.id) as
+    | { id: string; action: 'execute' | 'rollback'; applied_value: string; delivery_status: string; dispatched_at: string }
+    | undefined;
+
+  const caps = resolveInstallationControlCapabilities(params.command.tenant_id, params.command.installation_id);
+  const requestedValue = latestDispatch?.applied_value ?? params.command.proposed_value;
+
+  if (!latestDispatch || !['ACKNOWLEDGED', 'SENT'].includes(latestDispatch.delivery_status)) {
+    return recordVerificationEntry({
+      commandId: params.command.id,
+      dispatchId: latestDispatch?.id ?? null,
+      tenantId: params.command.tenant_id,
+      installationId: params.command.installation_id,
+      manufacturerId: caps.manufacturerId,
+      lifecycleStage: 'INDETERMINATE',
+      verificationStatus: 'INDETERMINATE',
+      parameterName: params.command.parameter_name,
+      originalValue: params.command.current_value,
+      requestedValue,
+      observedValue: null,
+      verificationSource: 'none',
+      verificationNotes: 'Command has not been confirmed delivered to physical hardware; state cannot be verified.',
+      checkedBy: params.actorUserId,
+    });
+  }
+
+  let observedRaw: string | number | null = null;
+  let source = 'post_dispatch_telemetry_readback';
+
+  if (params.readParameterImpl) {
+    const read = await params.readParameterImpl(params.command.parameter_name);
+    observedRaw = read.observedValue;
+    source = read.source;
+  } else {
+    // Check latest post-dispatch telemetry_extended_records for reported parameter readback
+    const ext = db
+      .prepare(
+        `SELECT measurements_json, raw_payload_json, source_provider, source_timestamp
+         FROM telemetry_extended_records
+         WHERE tenant_id = ? AND installation_id = ? AND ingested_at >= ?
+         ORDER BY ingested_at DESC LIMIT 1`
+      )
+      .get(params.command.tenant_id, params.command.installation_id, latestDispatch.dispatched_at) as
+      | { measurements_json: string; raw_payload_json: string; source_provider: string; source_timestamp: string }
+      | undefined;
+
+    if (ext) {
+      source = `telemetry_readback:${ext.source_provider}@${ext.source_timestamp}`;
+      const raw = JSON.parse(ext.raw_payload_json) as Record<string, unknown>;
+      const meas = JSON.parse(ext.measurements_json) as Record<string, unknown>;
+      if (raw[params.command.parameter_name] !== undefined) {
+        observedRaw = raw[params.command.parameter_name] as string | number;
+      } else if (params.command.parameter_name === 'max_grid_charge_current_a' && meas.battery_charge_limit_a != null) {
+        observedRaw = Number(meas.battery_charge_limit_a);
+      }
+    }
+  }
+
+  let lifecycleStage: CommandLifecycleStage;
+  let verificationStatus: CommandVerificationRow['verification_status'];
+  let notes: string;
+
+  if (observedRaw === null || observedRaw === undefined || String(observedRaw).trim() === '') {
+    lifecycleStage = 'INDETERMINATE';
+    verificationStatus = 'INDETERMINATE';
+    notes =
+      'No post-execution parameter readback received from inverter yet. State remains unverified/indeterminate until device reports the updated register.';
+  } else {
+    const reqNum = Number(requestedValue);
+    const obsNum = Number(observedRaw);
+    const matches =
+      !Number.isNaN(reqNum) && !Number.isNaN(obsNum)
+        ? Math.abs(reqNum - obsNum) <= 0.1
+        : String(observedRaw).trim() === String(requestedValue).trim();
+
+    if (matches) {
+      lifecycleStage = 'VERIFIED_SUCCESS';
+      verificationStatus = 'VERIFIED_SUCCESS';
+      notes = `Independent readback confirmed ${params.command.parameter_name}=${observedRaw}${params.command.unit} matches requested ${requestedValue}${params.command.unit}.`;
+      if (caps.manufacturerId) {
+        recordAdapterCommandMetrics(caps.manufacturerId, true);
+      }
+    } else {
+      lifecycleStage = 'VERIFIED_MISMATCH';
+      verificationStatus = 'VERIFIED_MISMATCH';
+      notes = `Physical state mismatch: inverter reported ${observedRaw}${params.command.unit} instead of requested ${requestedValue}${params.command.unit}.`;
+    }
+  }
+
+  const row = recordVerificationEntry({
+    commandId: params.command.id,
+    dispatchId: latestDispatch.id,
+    tenantId: params.command.tenant_id,
+    installationId: params.command.installation_id,
+    manufacturerId: caps.manufacturerId,
+    lifecycleStage,
+    verificationStatus,
+    parameterName: params.command.parameter_name,
+    originalValue: params.command.current_value,
+    requestedValue,
+    observedValue: observedRaw !== null && observedRaw !== undefined ? String(observedRaw) : null,
+    verificationSource: source,
+    verificationNotes: notes,
+    checkedBy: params.actorUserId,
+  });
+
+  recordAuditEvent({
+    tenant_id: params.command.tenant_id,
+    actor_user_id: params.actorUserId,
+    actor_role: params.actorRole,
+    action: 'REMOTE_COMMAND_PHYSICAL_STATE_VERIFIED',
+    resource_type: 'remote_command',
+    resource_id: params.command.id,
+    details: {
+      verification_id: row.id,
+      lifecycle_stage: lifecycleStage,
+      verification_status: verificationStatus,
+      requested_value: requestedValue,
+      observed_value: row.observed_value,
+      source,
+    },
+  });
+
+  return row;
 }

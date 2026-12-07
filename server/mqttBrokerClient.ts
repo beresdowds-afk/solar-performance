@@ -16,6 +16,7 @@ interface MqttRuntimeState {
   subscribedTopics: Set<string>;
   messagesReceived: number;
   messagesIngested: number;
+  messagesDeduplicated: number;
   messagesRejected: number;
   commandsPublished: number;
   lastConnectedAt: string | null;
@@ -31,6 +32,7 @@ const runtimeState: MqttRuntimeState = {
   subscribedTopics: new Set<string>(),
   messagesReceived: 0,
   messagesIngested: 0,
+  messagesDeduplicated: 0,
   messagesRejected: 0,
   commandsPublished: 0,
   lastConnectedAt: null,
@@ -110,6 +112,7 @@ export function handleIncomingMqttMessage(
   integration_id?: string;
   quality_flag?: string;
   alerts_raised?: string[];
+  duplicate?: boolean;
   error?: string;
 } {
   runtimeState.messagesReceived += 1;
@@ -180,13 +183,18 @@ export function handleIncomingMqttMessage(
       credentialFingerprint: integration.credential_fingerprint,
       rawPayload: parsedPayload,
     });
-    runtimeState.messagesIngested += 1;
+    if (result.duplicate) {
+      runtimeState.messagesDeduplicated += 1;
+    } else {
+      runtimeState.messagesIngested += 1;
+    }
     runtimeState.lastError = null;
     return {
       ok: true,
       integration_id: integration.id,
       quality_flag: result.quality_flag,
       alerts_raised: result.alerts_raised,
+      duplicate: result.duplicate,
     };
   } catch (err) {
     runtimeState.messagesRejected += 1;
@@ -365,6 +373,12 @@ export function startMqttBrokerClient(): void {
     connectTimeout: 10000,
     keepalive: 45,
     rejectUnauthorized: process.env.MQTT_TLS_REJECT_UNAUTHORIZED !== 'false',
+    will: {
+      topic: `solar-perf-intel/broker/${clientId}/status`,
+      payload: Buffer.from(JSON.stringify({ status: 'offline', clientId, reason: 'unexpected_disconnect' })),
+      qos: 1,
+      retain: true,
+    },
   };
 
   if (process.env.MQTT_USERNAME?.trim()) {
@@ -453,6 +467,7 @@ export function getMqttBrokerStatus(): {
   subscribed_topics: string[];
   messages_received: number;
   messages_ingested: number;
+  messages_deduplicated: number;
   messages_rejected: number;
   commands_published: number;
   last_connected_at: string | null;
@@ -470,6 +485,7 @@ export function getMqttBrokerStatus(): {
     subscribed_topics: Array.from(runtimeState.subscribedTopics).slice(0, 50),
     messages_received: runtimeState.messagesReceived,
     messages_ingested: runtimeState.messagesIngested,
+    messages_deduplicated: runtimeState.messagesDeduplicated,
     messages_rejected: runtimeState.messagesRejected,
     commands_published: runtimeState.commandsPublished,
     last_connected_at: runtimeState.lastConnectedAt,
