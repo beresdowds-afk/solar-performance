@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldAlert, Play, CheckCircle2, XCircle, Send, Plus, FileCheck2, CloudOff, RefreshCw, Trash2 } from 'lucide-react';
+import { ShieldAlert, Play, CheckCircle2, XCircle, Send, Plus, FileCheck2, CloudOff, RefreshCw, Trash2, Paperclip } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
+  estimateOfflineStorage,
   generateDraftIdempotencyKey,
   listOfflineCaseDrafts,
+  MAX_DRAFT_ATTACHMENTS,
+  readFileAsAttachment,
   removeOfflineCaseDraft,
   saveOfflineCaseDraft,
   updateOfflineCaseDraftError,
   type OfflineCaseDraft,
+  type OfflineDraftAttachment,
+  type OfflineStorageEstimate,
 } from '../pwa/offlineDrafts';
 import type { CalculationResult, DiagnosticRun, Installation, SupportCase, Tenant } from '../types';
 
@@ -71,8 +76,10 @@ export const LyraDiagnosticView: React.FC<Props> = ({
   const [newCaseChannel, setNewCaseChannel] = useState<'web' | 'whatsapp'>('web');
   const [newCaseTitle, setNewCaseTitle] = useState('');
   const [newCaseSymptom, setNewCaseSymptom] = useState('');
+  const [newCaseAttachments, setNewCaseAttachments] = useState<OfflineDraftAttachment[]>([]);
   const [creatingCase, setCreatingCase] = useState(false);
-  const [offlineDrafts, setOfflineDrafts] = useState<OfflineCaseDraft[]>(() => listOfflineCaseDrafts());
+  const [offlineDrafts, setOfflineDrafts] = useState<OfflineCaseDraft[]>([]);
+  const [offlineStorage, setOfflineStorage] = useState<OfflineStorageEstimate | null>(null);
   const [syncingDrafts, setSyncingDrafts] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
@@ -181,8 +188,14 @@ export const LyraDiagnosticView: React.FC<Props> = ({
     }
   };
 
+  const refreshOfflineState = async () => {
+    const [drafts, est] = await Promise.all([listOfflineCaseDrafts(), estimateOfflineStorage()]);
+    setOfflineDrafts(drafts);
+    setOfflineStorage(est);
+  };
+
   const syncOfflineDrafts = async () => {
-    const queued = listOfflineCaseDrafts();
+    const queued = await listOfflineCaseDrafts();
     if (queued.length === 0 || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
     setSyncingDrafts(true);
     setError(null);
@@ -200,31 +213,76 @@ export const LyraDiagnosticView: React.FC<Props> = ({
             title: draft.title,
             symptom_description: draft.symptom_description,
             run_lyra_immediately: true,
+            attachments: (draft.attachments || []).map((a) => ({
+              name: a.name,
+              type: a.type,
+              size: a.size,
+            })),
           }),
         });
-        setOfflineDrafts(removeOfflineCaseDraft(draft.idempotencyKey));
+        setOfflineDrafts(await removeOfflineCaseDraft(draft.idempotencyKey));
         syncedCount += 1;
         lastCaseId = res.id;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Sync failed';
-        setOfflineDrafts(updateOfflineCaseDraftError(draft.idempotencyKey, msg));
+        setOfflineDrafts(await updateOfflineCaseDraftError(draft.idempotencyKey, msg));
       }
     }
 
     if (syncedCount > 0) {
-      setSyncNotice(`Synced ${syncedCount} offline case draft${syncedCount === 1 ? '' : 's'} idempotently.`);
+      setSyncNotice(`Synced ${syncedCount} offline case draft${syncedCount === 1 ? '' : 's'} from IndexedDB idempotently.`);
       await loadCases(lastCaseId);
     }
+    setOfflineStorage(await estimateOfflineStorage());
     setSyncingDrafts(false);
   };
 
   useEffect(() => {
+    void refreshOfflineState();
+
     const onOnline = () => {
       void syncOfflineDrafts();
     };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void syncOfflineDrafts();
+      }
+    };
+    const onSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'OFFLINE_DRAFTS_SYNCED') {
+        const count = Number(event.data.syncedCount || 0);
+        setSyncNotice(`Background Sync delivered ${count} offline case draft${count === 1 ? '' : 's'} automatically.`);
+        void refreshOfflineState();
+        void loadCases();
+      }
+    };
+
     window.addEventListener('online', onOnline);
-    return () => window.removeEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibility);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+    };
   }, []);
+
+  const handleAttachmentFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setError(null);
+    const remaining = Math.max(0, MAX_DRAFT_ATTACHMENTS - newCaseAttachments.length);
+    const picked = Array.from(files).slice(0, remaining);
+    try {
+      const encoded = await Promise.all(picked.map((f) => readFileAsAttachment(f)));
+      setNewCaseAttachments((prev) => [...prev, ...encoded].slice(0, MAX_DRAFT_ATTACHMENTS));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to attach evidence file.');
+    }
+  };
 
   const handleCreateCase = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -235,8 +293,8 @@ export const LyraDiagnosticView: React.FC<Props> = ({
     const idempotencyKey = generateDraftIdempotencyKey();
     const selectedInst = installations.find((inst) => inst.id === newCaseInstId);
 
-    const queueLocally = () => {
-      const next = saveOfflineCaseDraft({
+    const queueLocally = async () => {
+      const next = await saveOfflineCaseDraft({
         idempotencyKey,
         installation_id: newCaseInstId,
         installation_name: selectedInst?.site_name || newCaseInstId,
@@ -244,18 +302,21 @@ export const LyraDiagnosticView: React.FC<Props> = ({
         title: newCaseTitle.trim(),
         symptom_description: newCaseSymptom.trim(),
         savedAt: new Date().toISOString(),
+        attachments: newCaseAttachments,
       });
       setOfflineDrafts(next);
+      setOfflineStorage(await estimateOfflineStorage());
       setShowNewCase(false);
       setNewCaseTitle('');
       setNewCaseSymptom('');
+      setNewCaseAttachments([]);
       setSyncNotice(
-        'Device is offline. Support case draft saved locally and queued for idempotent sync upon reconnection.'
+        'Device is offline. Support case draft & attachments saved to IndexedDB and registered for Background Sync.'
       );
     };
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      queueLocally();
+      await queueLocally();
       setCreatingCase(false);
       return;
     }
@@ -272,12 +333,14 @@ export const LyraDiagnosticView: React.FC<Props> = ({
             title: newCaseTitle,
             symptom_description: newCaseSymptom,
             run_lyra_immediately: true,
+            attachments: newCaseAttachments.map((a) => ({ name: a.name, type: a.type, size: a.size })),
           }),
         }
       );
       setShowNewCase(false);
       setNewCaseTitle('');
       setNewCaseSymptom('');
+      setNewCaseAttachments([]);
       if (res.diagnosticError) {
         setError(`Case created, but LYRA reported: ${res.diagnosticError}`);
       }
@@ -290,7 +353,7 @@ export const LyraDiagnosticView: React.FC<Props> = ({
         err instanceof TypeError ||
         (err instanceof Error && /failed to fetch|networkerror|load failed/i.test(err.message));
       if (isNetworkErr) {
-        queueLocally();
+        await queueLocally();
       } else {
         setError(err instanceof Error ? err.message : 'Failed to create case.');
       }
@@ -350,12 +413,13 @@ export const LyraDiagnosticView: React.FC<Props> = ({
                   <div className="font-medium text-slate-900 truncate">{d.title}</div>
                   <div className="text-slate-500 font-mono text-[11px]">
                     {d.installation_name} · {d.idempotencyKey}
+                    {d.attachments && d.attachments.length > 0 ? ` · ${d.attachments.length} attachment(s)` : ''}
                   </div>
                   {d.syncError && <div className="text-red-700 mt-0.5">{d.syncError}</div>}
                 </div>
                 <button
                   type="button"
-                  onClick={() => setOfflineDrafts(removeOfflineCaseDraft(d.idempotencyKey))}
+                  onClick={async () => setOfflineDrafts(await removeOfflineCaseDraft(d.idempotencyKey))}
                   className="text-slate-500 hover:text-red-700 p-1"
                   title="Discard draft"
                 >
@@ -364,6 +428,12 @@ export const LyraDiagnosticView: React.FC<Props> = ({
               </div>
             ))}
           </div>
+          {offlineStorage && (
+            <div className="text-[11px] text-amber-800 font-mono">
+              Storage: {offlineStorage.backend} ({Math.round(offlineStorage.usageBytes / 1024)} KB used) ·{' '}
+              {offlineStorage.backgroundSyncSupported ? 'Background Sync Active' : 'Foreground Reconnect Sync'}
+            </div>
+          )}
         </div>
       )}
 
@@ -778,6 +848,41 @@ export const LyraDiagnosticView: React.FC<Props> = ({
                   onChange={(e) => setNewCaseSymptom(e.target.value)}
                   className="w-full border border-slate-200 rounded px-3 py-1.5 text-sm"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-600 mb-1">
+                  Field Evidence Photos / Logs (optional, up to {MAX_DRAFT_ATTACHMENTS} files, stored in IndexedDB if offline)
+                </label>
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded cursor-pointer hover:bg-slate-50">
+                  <Paperclip className="w-3.5 h-3.5" />
+                  <span>Attach Photo or Log</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/*,.pdf,.txt,.csv"
+                    className="hidden"
+                    onChange={(e) => void handleAttachmentFiles(e.target.files)}
+                  />
+                </label>
+                {newCaseAttachments.length > 0 && (
+                  <div className="mt-2 space-y-1">
+                    {newCaseAttachments.map((att) => (
+                      <div key={att.id} className="flex items-center justify-between text-xs bg-slate-50 border border-slate-200 rounded px-2 py-1">
+                        <span className="truncate font-mono text-[11px]">
+                          {att.name} ({Math.max(1, Math.round(att.size / 1024))} KB)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setNewCaseAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                          className="text-slate-500 hover:text-red-700 ml-2"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">

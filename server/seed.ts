@@ -1,7 +1,21 @@
 import crypto from 'node:crypto';
-import { db } from './db.ts';
+import { shouldSeedDemoData } from './config.ts';
+import { db, recordAuditEvent } from './db.ts';
 import { calculatePvExpectedOutput } from './engineering.ts';
+import { seedGovernancePoliciesIfEmpty } from './governance.ts';
 import type { StringConfig } from './types.ts';
+
+export const DEMO_TENANT_IDS = ['tenant-helios-ng', 'tenant-savanna-solar'] as const;
+export const DEMO_USER_IDS = [
+  'usr-helios-principal',
+  'usr-helios-agent',
+  'usr-helios-tech',
+  'usr-helios-curator',
+  'usr-helios-admin',
+  'usr-helios-cust',
+  'usr-savanna-principal',
+  'usr-savanna-tech',
+] as const;
 
 function hashContent(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex');
@@ -1244,18 +1258,20 @@ function syncLegacyUsersToPlatform(): void {
   }
 }
 
-export function seedV11IfEmpty(): void {
-  syncLegacyUsersToPlatform();
+/**
+ * Production-safe essential catalog seeding (runs unconditionally on boot):
+ * - Commercial subscription plans (ORGANISATION + CUSTOMER scopes)
+ * - OD-01..OD-08 platform governance policy registry
+ */
+export function seedEssentialCatalogIfEmpty(): void {
+  seedGovernancePoliciesIfEmpty();
+
   const planCount = (db.prepare('SELECT COUNT(*) as cnt FROM plans').get() as { cnt: number }).cnt;
   if (planCount > 0) return;
 
-  const now = new Date();
-  const iso = (d: Date) => d.toISOString();
-  const plusDays = (days: number) => new Date(now.getTime() + days * 86400 * 1000).toISOString();
-
   // 1. Seed Distinct Organisation & Customer Plans (Section 5.1 / 8.3)
   const insertPlan = db.prepare(
-    `INSERT INTO plans (id, scope_type, plan_key, name, target_audience, billing_period, currency, price_minor, features_json, active, version)
+    `INSERT OR IGNORE INTO plans (id, scope_type, plan_key, name, target_audience, billing_period, currency, price_minor, features_json, active, version)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)`
   );
 
@@ -1344,6 +1360,25 @@ export function seedV11IfEmpty(): void {
       { feature_key: 'push_alerts', label: 'Real-time outage & battery push alerts', limit_value: 1, limit_unit: 'boolean' },
     ])
   );
+}
+
+export function seedV11IfEmpty(): void {
+  seedEssentialCatalogIfEmpty();
+  syncLegacyUsersToPlatform();
+
+  const existingDemoProfile = db
+    .prepare(`SELECT organisation_id FROM organisation_profiles WHERE organisation_id = 'tenant-helios-ng'`)
+    .get();
+  if (existingDemoProfile) return;
+
+  const hasDemoTenants = db
+    .prepare(`SELECT id FROM tenants WHERE id = 'tenant-helios-ng'`)
+    .get();
+  if (!hasDemoTenants) return;
+
+  const now = new Date();
+  const iso = (d: Date) => d.toISOString();
+  const plusDays = (days: number) => new Date(now.getTime() + days * 86400 * 1000).toISOString();
 
   // 2. Mirror Existing Tenants into Organisation Profiles & Brand Profiles
   db.prepare(
@@ -1508,5 +1543,135 @@ export function seedV11IfEmpty(): void {
      VALUES (?, ?, ?, ?, ?, 'NGN', 'PAID', ?, ?, ?)`
   ).run('inv-cust-001', 'sub-cust-adeyemi', 'INV-2026-2001', 1200000, 1200000, iso(now), iso(now), 'ps_ref_cust_2001');
 }
+
+/**
+ * Seeds demonstration tenants, installations, synthetic telemetry, cases, and warranties
+ * ONLY when SEED_DEMO_DATA permits (defaults to false in NODE_ENV=production).
+ */
+export function seedDemoDataIfEnabled(env: NodeJS.ProcessEnv = process.env): { seeded: boolean } {
+  if (!shouldSeedDemoData(env)) {
+    return { seeded: false };
+  }
+  seedIfEmpty();
+  seedPhase57IfEmpty();
+  seedV11IfEmpty();
+  return { seeded: true };
+}
+
+export function getDemoDataStatus(env: NodeJS.ProcessEnv = process.env) {
+  const placeholders = DEMO_TENANT_IDS.map(() => '?').join(',');
+  const demoTenants = (
+    db.prepare(`SELECT COUNT(*) as c FROM tenants WHERE id IN (${placeholders})`).get(...DEMO_TENANT_IDS) as { c: number }
+  ).c;
+  const demoInstallations = (
+    db.prepare(`SELECT COUNT(*) as c FROM installations WHERE tenant_id IN (${placeholders})`).get(...DEMO_TENANT_IDS) as { c: number }
+  ).c;
+  const demoTelemetry = (
+    db.prepare(`SELECT COUNT(*) as c FROM telemetry_points WHERE tenant_id IN (${placeholders})`).get(...DEMO_TENANT_IDS) as { c: number }
+  ).c;
+  const demoCases = (
+    db.prepare(`SELECT COUNT(*) as c FROM support_cases WHERE tenant_id IN (${placeholders})`).get(...DEMO_TENANT_IDS) as { c: number }
+  ).c;
+  const demoWorkOrders = (
+    db.prepare(`SELECT COUNT(*) as c FROM work_orders WHERE tenant_id IN (${placeholders})`).get(...DEMO_TENANT_IDS) as { c: number }
+  ).c;
+  const plansCount = (db.prepare('SELECT COUNT(*) as c FROM plans').get() as { c: number }).c;
+
+  return {
+    seed_demo_data_enabled: shouldSeedDemoData(env),
+    demo_data_present: demoTenants > 0 || demoInstallations > 0,
+    demo_tenant_ids: [...DEMO_TENANT_IDS],
+    counts: {
+      demo_tenants: demoTenants,
+      demo_installations: demoInstallations,
+      demo_telemetry_points: demoTelemetry,
+      demo_cases: demoCases,
+      demo_work_orders: demoWorkOrders,
+      production_plans: plansCount,
+    },
+  };
+}
+
+/**
+ * Cleanly removes all seeded demonstration tenant records, installations, synthetic telemetry,
+ * demo cases, warranties, and demo subscriptions while preserving essential catalog tables
+ * (plans, platform_governance_policies) and all real customer/organisation data.
+ */
+export function purgeDemoSeedData(actorUserId: string) {
+  const tPh = DEMO_TENANT_IDS.map(() => '?').join(',');
+  const uPh = DEMO_USER_IDS.map(() => '?').join(',');
+  const demoSubIds = ['sub-org-helios', 'sub-org-savanna-trial', 'sub-cust-adeyemi'];
+  const sPh = demoSubIds.map(() => '?').join(',');
+
+  const removed: Record<string, number> = {};
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Delete child tables referencing demo installations/tenants in FK-safe order
+    removed.remote_commands = Number(db.prepare(`DELETE FROM remote_commands WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.maintenance_schedules = Number(db.prepare(`DELETE FROM maintenance_schedules WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.warranty_records = Number(db.prepare(`DELETE FROM warranty_records WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.telemetry_alerts = Number(db.prepare(`DELETE FROM telemetry_alerts WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.telemetry_integrations = Number(db.prepare(`DELETE FROM telemetry_integrations WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.work_orders = Number(db.prepare(`DELETE FROM work_orders WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.diagnostic_runs = Number(db.prepare(`DELETE FROM diagnostic_runs WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.case_messages = Number(db.prepare(`DELETE FROM case_messages WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.support_cases = Number(db.prepare(`DELETE FROM support_cases WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.telemetry_points = Number(db.prepare(`DELETE FROM telemetry_points WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.load_items = Number(db.prepare(`DELETE FROM load_items WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.installation_revisions = Number(db.prepare(`DELETE FROM installation_revisions WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.installation_access_grants = Number(
+      db.prepare(`DELETE FROM installation_access_grants WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes
+    );
+    removed.installations = Number(db.prepare(`DELETE FROM installations WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.customers = Number(db.prepare(`DELETE FROM customers WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+
+    // Demo domain, branding, provisioning, and subscriptions
+    db.prepare(`DELETE FROM domain_tls_certificates WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM tenant_domains WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM tenant_brand_profiles WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM organisation_invitations WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM support_elevations WHERE target_organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM provisioning_steps WHERE job_id IN (SELECT id FROM provisioning_jobs WHERE organisation_id IN (${tPh}))`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM provisioning_jobs WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM organisation_profiles WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    db.prepare(`DELETE FROM proration_adjustments WHERE subscription_id IN (${sPh})`).run(...demoSubIds);
+    db.prepare(`DELETE FROM payment_transactions WHERE subscription_id IN (${sPh})`).run(...demoSubIds);
+    db.prepare(`DELETE FROM invoices WHERE subscription_id IN (${sPh})`).run(...demoSubIds);
+    removed.subscriptions = Number(db.prepare(`DELETE FROM subscriptions WHERE id IN (${sPh})`).run(...demoSubIds).changes);
+
+    // Demo organisation memberships & demo tenant_users (preserve actor if actor is non-demo)
+    db.prepare(`DELETE FROM organisation_memberships WHERE organisation_id IN (${tPh})`).run(...DEMO_TENANT_IDS);
+    removed.tenant_users = Number(db.prepare(`DELETE FROM tenant_users WHERE tenant_id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+    removed.tenants = Number(db.prepare(`DELETE FROM tenants WHERE id IN (${tPh})`).run(...DEMO_TENANT_IDS).changes);
+
+    // Mark demo platform users inactive if not the executing actor
+    db.prepare(
+      `UPDATE platform_users SET status = 'DEACTIVATED', deactivated_at = ? WHERE id IN (${uPh}) AND id != ?`
+    ).run(new Date().toISOString(), ...DEMO_USER_IDS, actorUserId);
+
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+
+  recordAuditEvent({
+    tenant_id: 'platform',
+    actor_user_id: actorUserId,
+    actor_role: 'platform_admin',
+    action: 'DEMO_SEED_DATA_PURGED',
+    resource_type: 'platform',
+    resource_id: 'demo_seed_data',
+    details: { removed },
+  });
+
+  return { ok: true, removed, status: getDemoDataStatus() };
+}
+
 
 

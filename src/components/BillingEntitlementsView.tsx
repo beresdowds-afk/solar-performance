@@ -39,20 +39,50 @@ function formatMoney(minor: number, currency: string): string {
   }).format(major);
 }
 
+interface PaymentProvidersResponse {
+  mode: 'test' | 'live';
+  providers: {
+    paystack: {
+      id: 'paystack';
+      label: string;
+      configured: boolean;
+      key_mode_mismatch: boolean;
+      mode: 'test' | 'live';
+      api_base_url: string;
+      webhook_url: string;
+    };
+    opay: {
+      id: 'opay';
+      label: string;
+      configured: boolean;
+      mode: 'test' | 'live';
+      api_base_url: string;
+      webhook_url: string;
+    };
+  };
+}
+
 export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authenticatedUserId }) => {
   const [scope, setScope] = useState<'ORGANISATION' | 'CUSTOMER'>('ORGANISATION');
+  const [selectedProvider, setSelectedProvider] = useState<'paystack' | 'opay'>('paystack');
+  const [paymentProviders, setPaymentProviders] = useState<PaymentProvidersResponse | null>(null);
   const [plans, setPlans] = useState<PlanCatalogItem[]>([]);
   const [orgSub, setOrgSub] = useState<SubscriptionDetail | null>(null);
   const [custSub, setCustSub] = useState<SubscriptionDetail | null>(null);
   const [invoices, setInvoices] = useState<InvoiceRow[]>([]);
   const [billingEvents, setBillingEvents] = useState<BillingEventRow[]>([]);
   const [pendingCheckout, setPendingCheckout] = useState<{
+    provider: 'paystack' | 'opay';
+    mode: string;
+    gateway_mode: string;
     subscription_id: string;
     provider_reference: string;
+    checkout_url: string | null;
     amount_minor: number;
     currency: string;
     plan_name: string;
   } | null>(null);
+  const [verifyingPayment, setVerifyingPayment] = useState(false);
   const [entitlementFeature, setEntitlementFeature] = useState('whitelabel_pwa');
   const [entitlementDecision, setEntitlementDecision] = useState<EntitlementDecision | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -61,7 +91,7 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
   const loadBilling = async () => {
     setError(null);
     try {
-      const [planRes, subRes] = await Promise.all([
+      const [planRes, subRes, provRes] = await Promise.all([
         apiFetch<{ data: { plans: PlanCatalogItem[] } }>('/api/v1/plans'),
         apiFetch<{
           data: {
@@ -71,12 +101,16 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
             billing_events: BillingEventRow[];
           };
         }>('/api/v1/subscriptions/current'),
+        apiFetch<{ data: PaymentProvidersResponse }>('/api/v1/payments/providers').catch(() => null),
       ]);
       setPlans(planRes.data.plans);
       setOrgSub(subRes.data.organisation_subscription);
       setCustSub(subRes.data.customer_subscription);
       setInvoices(subRes.data.invoices);
       setBillingEvents(subRes.data.billing_events);
+      if (provRes?.data) {
+        setPaymentProviders(provRes.data);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load subscription state.');
     }
@@ -103,11 +137,15 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
     }
 
     try {
-      const idemKey = `chk_${scope}_${scopeId}_${plan.id}_${Date.now()}`;
+      const idemKey = `chk_${selectedProvider}_${scope}_${scopeId}_${plan.id}_${Date.now()}`;
       const res = await apiFetch<{
         data: {
+          provider: 'paystack' | 'opay';
+          mode: string;
+          gateway_mode: string;
           subscription_id: string;
           provider_reference: string;
+          checkout_url: string | null;
           status: string;
           amount_minor: number;
           currency: string;
@@ -117,12 +155,21 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
       }>('/api/v1/subscriptions/checkout', {
         method: 'POST',
         headers: { 'Idempotency-Key': idemKey },
-        body: JSON.stringify({ scope_type: scope, scope_id: scopeId, plan_id: plan.id }),
+        body: JSON.stringify({
+          scope_type: scope,
+          scope_id: scopeId,
+          plan_id: plan.id,
+          provider: selectedProvider,
+        }),
       });
 
       setPendingCheckout({
+        provider: res.data.provider || selectedProvider,
+        mode: res.data.mode || 'test',
+        gateway_mode: res.data.gateway_mode || 'sandbox_unconfigured',
         subscription_id: res.data.subscription_id,
         provider_reference: res.data.provider_reference,
+        checkout_url: res.data.checkout_url || null,
         amount_minor: res.data.amount_minor,
         currency: res.data.currency,
         plan_name: res.data.plan_name || plan.name,
@@ -134,6 +181,35 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
     }
   };
 
+  const handleVerifyProviderPayment = async () => {
+    if (!pendingCheckout) return;
+    setVerifyingPayment(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        data: { verified: boolean; provider: string; status: string; raw_status?: string; error?: string | null };
+      }>(`/api/v1/payments/${pendingCheckout.provider}/verify`, {
+        method: 'POST',
+        body: JSON.stringify({ reference: pendingCheckout.provider_reference }),
+      });
+      if (res.data.verified) {
+        setNotice(
+          `${pendingCheckout.provider.toUpperCase()} server-side verification confirmed payment: subscription activated and invoice settled.`
+        );
+        setPendingCheckout(null);
+      } else {
+        setNotice(
+          `${pendingCheckout.provider.toUpperCase()} status is currently ${res.data.status}${res.data.raw_status ? ` (${res.data.raw_status})` : ''}.`
+        );
+      }
+      await loadBilling();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Server-side payment verification failed.');
+    } finally {
+      setVerifyingPayment(false);
+    }
+  };
+
   const handleSandboxSettle = async (eventType: 'payment.succeeded' | 'payment.failed') => {
     if (!pendingCheckout) return;
     setError(null);
@@ -141,6 +217,7 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
       await apiFetch('/api/v1/subscriptions/sandbox-settle', {
         method: 'POST',
         body: JSON.stringify({
+          provider: pendingCheckout.provider,
           subscription_id: pendingCheckout.subscription_id,
           provider_reference: pendingCheckout.provider_reference,
           amount_minor: pendingCheckout.amount_minor,
@@ -150,8 +227,8 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
       });
       setNotice(
         eventType === 'payment.succeeded'
-          ? 'Signed HMAC-SHA256 webhook verified: subscription activated and invoice settled.'
-          : 'Signed payment.failed webhook processed: subscription marked PAST_DUE.'
+          ? `Signed ${pendingCheckout.provider.toUpperCase()} webhook verified: subscription activated and invoice settled.`
+          : `Signed ${pendingCheckout.provider.toUpperCase()} payment.failed webhook processed: subscription marked PAST_DUE.`
       );
       setPendingCheckout(null);
       await loadBilling();
@@ -209,60 +286,108 @@ export const BillingEntitlementsView: React.FC<Props> = ({ activeTenantId, authe
           </p>
         </div>
 
-        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md text-xs">
-          <button
-            type="button"
-            onClick={() => setScope('ORGANISATION')}
-            className={`px-3 py-1.5 rounded font-medium whitespace-nowrap ${
-              scope === 'ORGANISATION' ? 'bg-white text-slate-900 border border-slate-200' : 'text-slate-600'
-            }`}
-          >
-            Organisation Scope
-          </button>
-          <button
-            type="button"
-            onClick={() => setScope('CUSTOMER')}
-            className={`px-3 py-1.5 rounded font-medium whitespace-nowrap ${
-              scope === 'CUSTOMER' ? 'bg-white text-slate-900 border border-slate-200' : 'text-slate-600'
-            }`}
-          >
-            Direct Customer Scope
-          </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md text-xs">
+            <button
+              type="button"
+              onClick={() => setSelectedProvider('paystack')}
+              className={`px-3 py-1.5 rounded font-medium whitespace-nowrap ${
+                selectedProvider === 'paystack' ? 'bg-slate-900 text-white' : 'text-slate-600'
+              }`}
+            >
+              Paystack {paymentProviders?.providers.paystack.configured ? '· Live' : '· Sandbox'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedProvider('opay')}
+              className={`px-3 py-1.5 rounded font-medium whitespace-nowrap ${
+                selectedProvider === 'opay' ? 'bg-emerald-700 text-white' : 'text-slate-600'
+              }`}
+            >
+              OPay {paymentProviders?.providers.opay.configured ? '· Live' : '· Sandbox'}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-md text-xs">
+            <button
+              type="button"
+              onClick={() => setScope('ORGANISATION')}
+              className={`px-3 py-1.5 rounded font-medium whitespace-nowrap ${
+                scope === 'ORGANISATION' ? 'bg-white text-slate-900 border border-slate-200' : 'text-slate-600'
+              }`}
+            >
+              Organisation Scope
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope('CUSTOMER')}
+              className={`px-3 py-1.5 rounded font-medium whitespace-nowrap ${
+                scope === 'CUSTOMER' ? 'bg-white text-slate-900 border border-slate-200' : 'text-slate-600'
+              }`}
+            >
+              Direct Customer Scope
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Pending Webhook Confirmation Banner */}
+      {/* Pending Webhook Confirmation / Hosted Checkout Banner */}
       {pendingCheckout && (
         <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 space-y-3 text-xs">
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
               <div className="font-semibold text-amber-950">
-                Checkout Created — PENDING_WEBHOOK_CONFIRMATION ({pendingCheckout.plan_name})
+                {pendingCheckout.provider === 'opay' ? 'OPay' : 'Paystack'} Checkout ({pendingCheckout.mode.toUpperCase()}) —
+                PENDING_WEBHOOK_CONFIRMATION ({pendingCheckout.plan_name})
               </div>
               <div className="text-amber-800 font-mono mt-0.5">
                 Ref: {pendingCheckout.provider_reference} · Amount:{' '}
                 {formatMoney(pendingCheckout.amount_minor, pendingCheckout.currency)}
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => handleSandboxSettle('payment.succeeded')}
-                className="px-3 py-1.5 bg-slate-900 text-white font-medium rounded hover:bg-slate-800 whitespace-nowrap"
-              >
-                Dispatch Signed payment.succeeded
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSandboxSettle('payment.failed')}
-                className="px-3 py-1.5 bg-white border border-red-300 text-red-700 font-medium rounded hover:bg-red-50 whitespace-nowrap"
-              >
-                Simulate payment.failed
-              </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {pendingCheckout.checkout_url && (
+                <a
+                  href={pendingCheckout.checkout_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 bg-emerald-700 text-white font-medium rounded hover:bg-emerald-800 whitespace-nowrap"
+                >
+                  Open {pendingCheckout.provider === 'opay' ? 'OPay' : 'Paystack'} Checkout
+                </a>
+              )}
+              {pendingCheckout.gateway_mode === 'live_api' && (
+                <button
+                  type="button"
+                  disabled={verifyingPayment}
+                  onClick={handleVerifyProviderPayment}
+                  className="px-3 py-1.5 bg-slate-900 text-white font-medium rounded hover:bg-slate-800 whitespace-nowrap disabled:opacity-50"
+                >
+                  {verifyingPayment ? 'Verifying...' : 'Verify Payment Status'}
+                </button>
+              )}
+              {pendingCheckout.gateway_mode !== 'live_api' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleSandboxSettle('payment.succeeded')}
+                    className="px-3 py-1.5 bg-slate-900 text-white font-medium rounded hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    Dispatch Signed payment.succeeded
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSandboxSettle('payment.failed')}
+                    className="px-3 py-1.5 bg-white border border-red-300 text-red-700 font-medium rounded hover:bg-red-50 whitespace-nowrap"
+                  >
+                    Simulate payment.failed
+                  </button>
+                </>
+              )}
             </div>
           </div>
           <p className="text-amber-800">
-            Checkout initiation never mutates active entitlements directly; only HMAC-SHA256 verified webhook settlement activates paid capabilities.
+            Checkout initiation never mutates active entitlements directly; only HMAC-SHA512 verified provider webhooks or server-side verification settle paid capabilities.
           </p>
         </div>
       )}

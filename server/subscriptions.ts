@@ -1,16 +1,19 @@
 import crypto from 'node:crypto';
+import { getTrialDurationDays, resolveRequiredSecret } from './config.ts';
 import { db, recordAuditEvent } from './db.ts';
+import { evaluateTrialEligibility, recordTrialEligibilityClaims } from './governance.ts';
 import type { EntitlementDecision, SubscriptionScopeType } from './types.ts';
 
-const WEBHOOK_SECRET =
-  process.env.PAYMENT_WEBHOOK_SECRET || crypto.randomBytes(32).toString('hex');
+function getWebhookSecret(): string {
+  return resolveRequiredSecret('PAYMENT_WEBHOOK_SECRET');
+}
 
 export function getWebhookSigningKeyFingerprint(): string {
-  return `hmac-sha256:${crypto.createHash('sha256').update(WEBHOOK_SECRET).digest('hex').slice(0, 12)}`;
+  return `hmac-sha256:${crypto.createHash('sha256').update(getWebhookSecret()).digest('hex').slice(0, 12)}`;
 }
 
 export function signWebhookPayload(rawBody: string): string {
-  return crypto.createHmac('sha256', WEBHOOK_SECRET).update(rawBody).digest('hex');
+  return crypto.createHmac('sha256', getWebhookSecret()).update(rawBody).digest('hex');
 }
 
 export function verifyWebhookSignature(rawBody: string, signatureHeader: string): boolean {
@@ -23,7 +26,7 @@ export function verifyWebhookSignature(rawBody: string, signatureHeader: string)
 }
 
 /**
- * Section 6.1 & 6.2: Durable, Idempotent Organisation Provisioning & 14-Day Trial Start
+ * Section 6.1 & 6.2: Durable, Idempotent Organisation Provisioning & 14-Day Trial Start (with OD-03 Repeat-Trial Anti-Abuse)
  */
 export function provisionOrganisationIdempotent(params: {
   userId: string;
@@ -64,6 +67,15 @@ export function provisionOrganisationIdempotent(params: {
       trial: sub,
     };
   }
+
+  // OD-03: Evaluate repeat-trial anti-abuse eligibility before granting a new free trial
+  const trialEligibility = evaluateTrialEligibility({
+    userId: params.userId,
+    email: params.userEmail,
+    legalName: params.legalName,
+    supportPhone: params.supportPhone,
+  });
+  const trialDays = trialEligibility.eligible ? getTrialDurationDays() : 0;
 
   const now = new Date();
   const isoNow = now.toISOString();
@@ -138,15 +150,38 @@ export function provisionOrganisationIdempotent(params: {
        VALUES (?, ?, ?, ?, 'installer_principal', 'ACTIVE', ?)`
     ).run(`mem_${crypto.randomUUID().slice(0, 8)}`, orgId, params.userId, legacyTuId, isoNow);
 
-    // 14-calendar-day UTC trial starts ONLY when workspace provisioning completes (BILL-001)
-    const trialEnds = new Date(now.getTime() + 14 * 86400 * 1000).toISOString();
+    // BILL-001 + OD-03: Trial starts ONLY when workspace provisioning completes & caller passes anti-abuse check.
+    // Repeat trials provision as TRIAL_EXPIRED (commercial features require paid upgrade; safety/support never gated).
+    const trialEnds = trialEligibility.eligible
+      ? new Date(now.getTime() + trialDays * 86400 * 1000).toISOString()
+      : isoNow;
+    const initialSubStatus = trialEligibility.eligible ? 'TRIALING' : 'TRIAL_EXPIRED';
     const subId = `sub_org_${crypto.randomUUID().slice(0, 8)}`;
     db.prepare(
       `INSERT INTO subscriptions (
         id, scope_type, scope_id, plan_id, status, trial_started_at, trial_ends_at,
         current_period_start, current_period_end, cancel_at_period_end, provider, created_at
-      ) VALUES (?, 'ORGANISATION', ?, 'plan-org-growth', 'TRIALING', ?, ?, ?, ?, 0, 'trial_engine', ?)`
-    ).run(subId, orgId, isoNow, trialEnds, isoNow, trialEnds, isoNow);
+      ) VALUES (?, 'ORGANISATION', ?, 'plan-org-growth', ?, ?, ?, ?, ?, 0, 'trial_engine', ?)`
+    ).run(
+      subId,
+      orgId,
+      initialSubStatus,
+      trialEligibility.eligible ? isoNow : null,
+      trialEligibility.eligible ? trialEnds : null,
+      isoNow,
+      trialEnds,
+      isoNow
+    );
+
+    if (trialEligibility.eligible) {
+      recordTrialEligibilityClaims({
+        organisationId: orgId,
+        userId: params.userId,
+        email: params.userEmail,
+        legalName: params.legalName,
+        supportPhone: params.supportPhone,
+      });
+    }
 
     const shortBrand = params.displayName.trim().replace(/\s+/g, '').slice(0, 12) || 'SolarHub';
     db.prepare(
@@ -185,7 +220,14 @@ export function provisionOrganisationIdempotent(params: {
     ).run(
       `obx_${crypto.randomUUID().slice(0, 10)}`,
       orgId,
-      JSON.stringify({ organisation_id: orgId, job_id: jobId, subscription_id: subId, trial_ends_at: trialEnds }),
+      JSON.stringify({
+        organisation_id: orgId,
+        display_name: params.displayName.trim(),
+        job_id: jobId,
+        subscription_id: subId,
+        trial_eligible: trialEligibility.eligible,
+        trial_ends_at: trialEligibility.eligible ? trialEnds : null,
+      }),
       isoNow
     );
 
@@ -199,10 +241,16 @@ export function provisionOrganisationIdempotent(params: {
     tenant_id: orgId,
     actor_user_id: params.userId,
     actor_role: 'installer_principal',
-    action: 'ORGANISATION_PROVISIONED_WITH_TRIAL',
+    action: trialEligibility.eligible ? 'ORGANISATION_PROVISIONED_WITH_TRIAL' : 'REPEAT_TRIAL_BLOCKED',
     resource_type: 'organisation',
     resource_id: orgId,
-    details: { job_id: jobId, trial_days: 14 },
+    details: {
+      job_id: jobId,
+      trial_days: trialDays,
+      trial_eligible: trialEligibility.eligible,
+      matched_fingerprint_type: trialEligibility.matched_fingerprint_type,
+      prior_organisation_id: trialEligibility.prior_organisation_id,
+    },
   });
 
   const sub = db
@@ -219,6 +267,7 @@ export function provisionOrganisationIdempotent(params: {
     provisioning_job_id: jobId,
     steps,
     trial: sub,
+    trial_eligibility: trialEligibility,
   };
 }
 
@@ -327,6 +376,18 @@ export function evaluateEntitlement(params: {
         .prepare(`SELECT COUNT(*) as cnt FROM organisation_memberships WHERE organisation_id = ? AND status = 'ACTIVE'`)
         .get(params.scopeId) as { cnt: number }
     ).cnt;
+  } else if (params.scopeType === 'ORGANISATION' && params.featureKey === 'advanced_telemetry') {
+    currentUsage = (
+      db
+        .prepare('SELECT COUNT(*) as cnt FROM telemetry_integrations WHERE tenant_id = ?')
+        .get(params.scopeId) as { cnt: number }
+    ).cnt;
+  } else if (params.scopeType === 'CUSTOMER' && params.featureKey === 'customer_installations') {
+    currentUsage = (
+      db
+        .prepare(`SELECT COUNT(*) as cnt FROM installation_access_grants WHERE user_id = ? AND status = 'ACTIVE'`)
+        .get(params.scopeId) as { cnt: number }
+    ).cnt;
   }
 
   const withinLimit =
@@ -432,11 +493,11 @@ export function processVerifiedPaymentWebhook(params: {
          WHERE id = ?`
       ).run(nowIso, periodEnd, params.provider, sub.id);
 
-      const txExists = db
-        .prepare('SELECT id FROM payment_transactions WHERE provider_reference = ?')
-        .get(params.providerPaymentReference);
+      const existingTx = db
+        .prepare('SELECT id, status FROM payment_transactions WHERE provider_reference = ?')
+        .get(params.providerPaymentReference) as { id: string; status: string } | undefined;
 
-      if (!txExists) {
+      if (!existingTx) {
         db.prepare(
           `INSERT INTO payment_transactions (id, subscription_id, provider, provider_reference, amount_minor, currency, status, idempotency_key, occurred_at)
            VALUES (?, ?, ?, ?, ?, ?, 'SUCCEEDED', ?, ?)`
@@ -450,7 +511,17 @@ export function processVerifiedPaymentWebhook(params: {
           `idem_${params.providerEventId}`,
           nowIso
         );
+      } else if (existingTx.status !== 'SUCCEEDED') {
+        db.prepare(
+          `UPDATE payment_transactions SET status = 'SUCCEEDED', provider = ?, amount_minor = ?, currency = ?, occurred_at = ? WHERE id = ?`
+        ).run(params.provider, params.amountMinor, params.currency, nowIso, existingTx.id);
+      }
 
+      const existingInv = db
+        .prepare('SELECT id FROM invoices WHERE provider_invoice_ref = ?')
+        .get(params.providerPaymentReference);
+
+      if (!existingInv) {
         const invNum = `INV-${new Date().getUTCFullYear()}-${crypto.randomInt(10000, 99999)}`;
         db.prepare(
           `INSERT INTO invoices (id, subscription_id, invoice_number, amount_due_minor, amount_paid_minor, currency, status, due_at, paid_at, provider_invoice_ref)
@@ -468,6 +539,9 @@ export function processVerifiedPaymentWebhook(params: {
         );
       }
     } else if (params.eventType === 'payment.failed') {
+      db.prepare(`UPDATE payment_transactions SET status = 'FAILED' WHERE provider_reference = ? AND status = 'PENDING'`).run(
+        params.providerPaymentReference
+      );
       db.prepare(`UPDATE subscriptions SET status = 'PAST_DUE' WHERE id = ?`).run(sub.id);
     } else if (params.eventType === 'refund.succeeded' || params.eventType === 'chargeback.opened') {
       db.prepare(`UPDATE subscriptions SET status = 'SUSPENDED' WHERE id = ?`).run(sub.id);
@@ -499,5 +573,238 @@ export function processVerifiedPaymentWebhook(params: {
     subscription_id: sub.id,
     scope_type: sub.scope_type,
     scope_id: sub.scope_id,
+  };
+}
+
+/**
+ * Idempotently record metered feature usage (e.g., lyra_diagnostics, customer_lyra) into usage_records.
+ */
+export function recordFeatureUsage(params: {
+  scopeType: SubscriptionScopeType;
+  scopeId: string;
+  featureKey: string;
+  quantity?: number;
+  unit?: string;
+  sourceEventId: string;
+}): void {
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const periodStart = new Date(Date.UTC(year, month, 1, 0, 0, 0)).toISOString();
+  const periodEnd = new Date(Date.UTC(year, month + 1, 0, 23, 59, 59)).toISOString();
+
+  db.prepare(
+    `INSERT OR IGNORE INTO usage_records (
+      id, scope_type, scope_id, feature_key, quantity, unit, period_start, period_end, source_event_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    `usg_${crypto.randomUUID().slice(0, 10)}`,
+    params.scopeType,
+    params.scopeId,
+    params.featureKey,
+    params.quantity ?? 1,
+    params.unit || 'runs',
+    periodStart,
+    periodEnd,
+    params.sourceEventId
+  );
+}
+
+export interface ProrationCalculation {
+  remaining_ratio: number;
+  unused_credit_minor: number;
+  new_plan_charge_minor: number;
+  net_delta_minor: number;
+  adjustment_type: 'UPGRADE_CHARGE' | 'DOWNGRADE_CREDIT' | 'NO_CHARGE';
+}
+
+/**
+ * Pure deterministic server-side proration calculator in integer minor currency units.
+ */
+export function calculatePlanProration(params: {
+  currentPlanPriceMinor: number;
+  nextPlanPriceMinor: number;
+  periodStartIso: string;
+  periodEndIso: string;
+  nowIso?: string;
+  subscriptionStatus: string;
+}): ProrationCalculation {
+  if (params.subscriptionStatus === 'TRIALING' || params.subscriptionStatus === 'TRIAL_EXPIRED') {
+    return {
+      remaining_ratio: 1,
+      unused_credit_minor: 0,
+      new_plan_charge_minor: 0,
+      net_delta_minor: 0,
+      adjustment_type: 'NO_CHARGE',
+    };
+  }
+
+  const startMs = new Date(params.periodStartIso).getTime();
+  const endMs = new Date(params.periodEndIso).getTime();
+  const nowMs = new Date(params.nowIso || new Date().toISOString()).getTime();
+  const totalSpan = Math.max(1, endMs - startMs);
+  const remainingMs = Math.max(0, Math.min(totalSpan, endMs - nowMs));
+  const remainingRatio = Math.round((remainingMs / totalSpan) * 10000) / 10000;
+
+  const unusedCreditMinor = Math.round(params.currentPlanPriceMinor * remainingRatio);
+  const newPlanChargeMinor = Math.round(params.nextPlanPriceMinor * remainingRatio);
+  const netDeltaMinor = newPlanChargeMinor - unusedCreditMinor;
+
+  const adjustmentType: ProrationCalculation['adjustment_type'] =
+    netDeltaMinor > 0 ? 'UPGRADE_CHARGE' : netDeltaMinor < 0 ? 'DOWNGRADE_CREDIT' : 'NO_CHARGE';
+
+  return {
+    remaining_ratio: remainingRatio,
+    unused_credit_minor: unusedCreditMinor,
+    new_plan_charge_minor: newPlanChargeMinor,
+    net_delta_minor: netDeltaMinor,
+    adjustment_type: adjustmentType,
+  };
+}
+
+/**
+ * Atomically change subscription plan, compute proration, record proration_adjustments ledger row,
+ * issue an OPEN invoice (upgrade) or CREDIT_NOTE (downgrade), and emit an outbox event.
+ */
+export function applyPlanChangeWithProration(params: {
+  subscriptionId: string;
+  nextPlanId: string;
+  actorUserId: string;
+  nowIso?: string;
+}) {
+  const nowIso = params.nowIso || new Date().toISOString();
+  const sub = db
+    .prepare(
+      `SELECT s.*, p.price_minor as current_price_minor, p.currency as current_currency, p.name as current_plan_name
+       FROM subscriptions s
+       JOIN plans p ON p.id = s.plan_id
+       WHERE s.id = ?`
+    )
+    .get(params.subscriptionId) as
+    | {
+        id: string;
+        scope_type: SubscriptionScopeType;
+        scope_id: string;
+        plan_id: string;
+        status: string;
+        current_period_start: string;
+        current_period_end: string;
+        current_price_minor: number;
+        current_currency: string;
+        current_plan_name: string;
+      }
+    | undefined;
+
+  if (!sub) {
+    throw new Error('NOT_FOUND: Subscription not found.');
+  }
+
+  const nextPlan = db
+    .prepare('SELECT id, name, price_minor, currency FROM plans WHERE id = ? AND scope_type = ? AND active = 1')
+    .get(params.nextPlanId, sub.scope_type) as
+    | { id: string; name: string; price_minor: number; currency: string }
+    | undefined;
+
+  if (!nextPlan) {
+    throw new Error('INVALID_PLAN_SCOPE: Target plan must be active and match subscription scope.');
+  }
+
+  const proration = calculatePlanProration({
+    currentPlanPriceMinor: sub.current_price_minor,
+    nextPlanPriceMinor: nextPlan.price_minor,
+    periodStartIso: sub.current_period_start,
+    periodEndIso: sub.current_period_end,
+    nowIso,
+    subscriptionStatus: sub.status,
+  });
+
+  const prorationId = `pro_${crypto.randomUUID().slice(0, 10)}`;
+  let invoiceId: string | null = null;
+  let invoiceNumber: string | null = null;
+
+  db.exec('BEGIN');
+  try {
+    db.prepare('UPDATE subscriptions SET plan_id = ? WHERE id = ?').run(nextPlan.id, sub.id);
+
+    if (proration.net_delta_minor !== 0) {
+      invoiceId = `inv_${crypto.randomUUID().slice(0, 8)}`;
+      const prefix = proration.net_delta_minor > 0 ? 'INV-PRO' : 'CRN-PRO';
+      invoiceNumber = `${prefix}-${new Date(nowIso).getUTCFullYear()}-${crypto.randomInt(10000, 99999)}`;
+      const status = proration.net_delta_minor > 0 ? 'OPEN' : 'CREDIT_NOTE';
+      const dueAt = new Date(new Date(nowIso).getTime() + 7 * 86400 * 1000).toISOString();
+
+      db.prepare(
+        `INSERT INTO invoices (
+          id, subscription_id, invoice_number, amount_due_minor, amount_paid_minor, currency, status, due_at, paid_at, provider_invoice_ref
+        ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, NULL, ?)`
+      ).run(
+        invoiceId,
+        sub.id,
+        invoiceNumber,
+        proration.net_delta_minor,
+        nextPlan.currency,
+        status,
+        dueAt,
+        prorationId
+      );
+    }
+
+    db.prepare(
+      `INSERT INTO proration_adjustments (
+        id, subscription_id, previous_plan_id, next_plan_id, period_start, period_end,
+        remaining_ratio, unused_credit_minor, new_plan_charge_minor, net_delta_minor,
+        currency, invoice_id, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      prorationId,
+      sub.id,
+      sub.plan_id,
+      nextPlan.id,
+      sub.current_period_start,
+      sub.current_period_end,
+      proration.remaining_ratio,
+      proration.unused_credit_minor,
+      proration.new_plan_charge_minor,
+      proration.net_delta_minor,
+      nextPlan.currency,
+      invoiceId,
+      params.actorUserId,
+      nowIso
+    );
+
+    db.prepare(
+      `INSERT INTO outbox_events (id, aggregate_type, aggregate_id, event_type, payload_json, created_at, attempts)
+       VALUES (?, 'subscription', ?, 'subscription.plan_changed', ?, ?, 0)`
+    ).run(
+      `obx_${crypto.randomUUID().slice(0, 10)}`,
+      sub.id,
+      JSON.stringify({
+        subscription_id: sub.id,
+        previous_plan_id: sub.plan_id,
+        next_plan_id: nextPlan.id,
+        proration_id: prorationId,
+        net_delta_minor: proration.net_delta_minor,
+        invoice_id: invoiceId,
+      }),
+      nowIso
+    );
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return {
+    subscription_id: sub.id,
+    scope_type: sub.scope_type,
+    scope_id: sub.scope_id,
+    previous_plan_id: sub.plan_id,
+    plan_id: nextPlan.id,
+    plan_name: nextPlan.name,
+    proration_id: prorationId,
+    proration,
+    invoice_id: invoiceId,
+    invoice_number: invoiceNumber,
   };
 }

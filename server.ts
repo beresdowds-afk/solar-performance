@@ -3,7 +3,14 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import express from 'express';
 import path from 'node:path';
-import { db, initSchema, recordAuditEvent } from './server/db.ts';
+import {
+  allowPersonaHeaderFallback,
+  isAdminMfaRequired,
+  isProduction,
+  isSupportElevationEnforced,
+  validateRuntimeConfiguration,
+} from './server/config.ts';
+import { checkDatabaseHealth, closeDatabase, db, initSchema, recordAuditEvent } from './server/db.ts';
 import {
   analyzeSystemPerformanceBalance,
   calculateBatteryAutonomy,
@@ -14,22 +21,64 @@ import {
   runEngineeringSelfTests,
 } from './server/engineering.ts';
 import { buildFleetAnalytics, deriveWarrantyStatus } from './server/analytics.ts';
-import { runLyraDiagnostic } from './server/lyra.ts';
-import { seedIfEmpty, seedPhase57IfEmpty, seedV11IfEmpty } from './server/seed.ts';
-import { resolveCookieSession } from './server/identity.ts';
+import { hasCriticalSafetyIndicators, runLyraDiagnostic } from './server/lyra.ts';
+import { seedDemoDataIfEnabled, seedEssentialCatalogIfEmpty } from './server/seed.ts';
+import { hasActiveSupportElevation, hasEnabledMfa, resolveCookieSession } from './server/identity.ts';
+import { startLifecycleWorker, stopLifecycleWorker } from './server/lifecycleWorker.ts';
+import { startOutboxWorker, stopOutboxWorker } from './server/outboxConsumer.ts';
+import { buildAndroidAssetLinks, buildAppleAppSiteAssociation } from './server/governance.ts';
+import { startPushWorker, stopPushWorker } from './server/webPush.ts';
+import { logger, metrics, observabilityMiddleware } from './server/observability.ts';
 import { registerV1Routes } from './server/v1Routes.ts';
 import { registerAdminRoutes } from './server/adminRoutes.ts';
-import { evaluateEntitlement } from './server/subscriptions.ts';
+import { evaluateEntitlement, recordFeatureUsage } from './server/subscriptions.ts';
+import {
+  buildTransactionalEmailHtml,
+  isSendchampConfigured,
+  isValidEmail,
+  sendEmail,
+  sendSms,
+  sendWhatsAppText,
+} from './server/sendchamp.ts';
 import { ingestAdapterTelemetry } from './server/telemetryAdapters.ts';
+import {
+  getMqttBrokerStatus,
+  refreshMqttSubscriptions,
+  startMqttBrokerClient,
+  stopMqttBrokerClient,
+} from './server/mqttBrokerClient.ts';
+import {
+  getCloudPollerStatus,
+  getRedactedTransportConfig,
+  pollSingleIntegration,
+  startInverterCloudPoller,
+  stopInverterCloudPoller,
+  upsertIntegrationTransportConfig,
+} from './server/inverterCloudPoller.ts';
+import {
+  REMOTE_PARAM_SPECS,
+  dispatchRemoteCommandToHardware,
+  listCommandDispatches,
+} from './server/remoteCommandDispatcher.ts';
 import { getInstallationWeather } from './server/weather.ts';
 import type { AdapterType, EquipmentModel, Installation, LoadItem, TelemetryPoint, TenantUser, UserRole } from './server/types.ts';
 
-initSchema();
-seedIfEmpty();
-seedPhase57IfEmpty();
-seedV11IfEmpty();
+// Fail fast in production if required cryptographic secrets are missing or weak
+const runtimeConfigCheck = validateRuntimeConfiguration();
+if (!runtimeConfigCheck.ok) {
+  logger.error('STARTUP_CONFIGURATION_INVALID', { errors: runtimeConfigCheck.errors });
+  throw new Error(runtimeConfigCheck.errors.join(' | '));
+}
+if (runtimeConfigCheck.warnings.length > 0 && process.env.SUPPRESS_TEST_LOGS !== 'true') {
+  logger.warn('STARTUP_CONFIGURATION_WARNINGS', { warnings: runtimeConfigCheck.warnings });
+}
 
-const app = express();
+initSchema();
+seedEssentialCatalogIfEmpty();
+seedDemoDataIfEnabled();
+
+export const app = express();
+app.set('trust proxy', 1);
 app.use(
   express.json({
     limit: '10mb',
@@ -39,33 +88,102 @@ app.use(
   })
 );
 
-// Correlation ID middleware (Section 12.2: X-Request-ID propagation)
-app.use((req, res, next) => {
-  const incoming = String(req.header('x-request-id') || '').trim();
-  const safeId = /^[A-Za-z0-9._-]{4,128}$/.test(incoming) ? incoming : `req_${crypto.randomUUID()}`;
-  (req as unknown as { requestId?: string }).requestId = safeId;
-  res.setHeader('X-Request-ID', safeId);
-  next();
+// Structured observability, W3C traceparent & X-Request-ID correlation middleware
+app.use(observabilityMiddleware);
+
+// Health, Readiness & Prometheus Metrics endpoints
+app.get('/healthz', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'solar-performance-intelligence',
+    version: '1.1.0',
+    uptime_sec: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/readyz', (_req, res) => {
+  const dbHealth = checkDatabaseHealth();
+  const cfg = validateRuntimeConfiguration();
+  const ready = dbHealth.ok && cfg.ok;
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ready' : 'degraded',
+    database: dbHealth,
+    config_ok: cfg.ok,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/metrics', (req, res) => {
+  const metricsToken = process.env.METRICS_BEARER_TOKEN?.trim();
+  if (isProduction() || metricsToken) {
+    const authHeader = req.header('authorization') || '';
+    const tokenOk = Boolean(metricsToken && authHeader === `Bearer ${metricsToken}`);
+    const sess = resolveCookieSession(req);
+    const isAdminSess = Boolean(
+      sess &&
+        db
+          .prepare(
+            `SELECT id FROM organisation_memberships WHERE user_id = ? AND role_key = 'platform_admin' AND status = 'ACTIVE' LIMIT 1`
+          )
+          .get(sess.user.id)
+    );
+    if (!tokenOk && !isAdminSess) {
+      res.status(401).json({ error: 'METRICS_AUTH_REQUIRED' });
+      return;
+    }
+  }
+  const dbHealth = checkDatabaseHealth();
+  res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+  res.send(
+    metrics.renderPrometheusText({
+      database_ready: dbHealth.ok ? 1 : 0,
+      database_tables: dbHealth.table_count,
+    })
+  );
+});
+
+// OD-08: Android TWA Digital Asset Links & iOS Universal Links (Capacitor / Native Store Packaging)
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.json(buildAndroidAssetLinks());
+});
+
+app.get('/.well-known/apple-app-site-association', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.json(buildAppleAppSiteAssociation());
 });
 
 interface AuthContext {
   tenantId: string;
   user: TenantUser;
+  authMode: 'session' | 'header_context';
+  mfaVerified: boolean;
+  supportElevationId?: string;
+}
+
+interface AuthResolutionFailure {
+  status: 401 | 403;
+  code: string;
+  error: string;
 }
 
 /**
- * Server-side Tenant & RBAC Context Resolution (INS-001 / Section 5.2)
- * Never trusts an arbitrary tenant header unless the user belongs to that tenant
- * (or is platform_admin / knowledge_curator operating on platform governance).
+ * Server-side Tenant & RBAC Context Resolution (INS-001 / Section 5.2 / TEN-010)
+ * - In production, strictly requires a verified cookie or Bearer session (no x-user-id impersonation).
+ * - Enforces time-bound, purpose-bound support_elevations when platform_admin accesses another tenant.
  */
-function resolveTenantContext(req: express.Request): AuthContext | null {
+function resolveTenantContext(
+  req: express.Request
+): { ok: true; ctx: AuthContext } | { ok: false; failure: AuthResolutionFailure } {
   const cookieSess = resolveCookieSession(req);
   const explicitTenantHeader = req.header('x-tenant-id');
 
   if (cookieSess) {
     const targetTenantId = explicitTenantHeader || cookieSess.activeOrgId || '';
-    // Check explicit organisation membership
     if (targetTenantId) {
+      // 1. Direct active organisation membership
       const mem = db
         .prepare(
           `SELECT role_key FROM organisation_memberships
@@ -75,42 +193,87 @@ function resolveTenantContext(req: express.Request): AuthContext | null {
 
       if (mem) {
         return {
-          tenantId: targetTenantId,
-          user: {
-            id: cookieSess.user.id,
-            tenant_id: targetTenantId,
-            name: cookieSess.user.display_name,
-            email: '',
-            role: mem.role_key,
-            region: cookieSess.user.country_code,
-            active: true,
+          ok: true,
+          ctx: {
+            tenantId: targetTenantId,
+            authMode: 'session',
+            mfaVerified: cookieSess.mfaVerified,
+            user: {
+              id: cookieSess.user.id,
+              tenant_id: targetTenantId,
+              name: cookieSess.user.display_name,
+              email: '',
+              role: mem.role_key,
+              region: cookieSess.user.country_code,
+              active: true,
+            },
           },
         };
       }
 
-      // Check platform-level roles
+      // 2. Platform-level roles crossing into a customer tenant
       const globalMem = db
         .prepare(
           `SELECT role_key FROM organisation_memberships
            WHERE user_id = ? AND status = 'ACTIVE' AND role_key IN ('platform_admin', 'knowledge_curator') LIMIT 1`
         )
         .get(cookieSess.user.id) as { role_key: UserRole } | undefined;
+
       if (globalMem) {
+        // TEN-010: platform_admin accessing another organisation's tenant endpoints MUST hold an active support elevation
+        if (globalMem.role_key === 'platform_admin' && isSupportElevationEnforced()) {
+          const elevation = hasActiveSupportElevation(cookieSess.user.id, targetTenantId);
+          if (!elevation.active) {
+            return {
+              ok: false,
+              failure: {
+                status: 403,
+                code: 'SUPPORT_ELEVATION_REQUIRED',
+                error:
+                  'SUPPORT_ELEVATION_REQUIRED (TEN-010): Cross-tenant admin access requires an active, unexpired support elevation grant for this organisation.',
+              },
+            };
+          }
+          return {
+            ok: true,
+            ctx: {
+              tenantId: targetTenantId,
+              authMode: 'session',
+              mfaVerified: cookieSess.mfaVerified,
+              supportElevationId: elevation.elevationId,
+              user: {
+                id: cookieSess.user.id,
+                tenant_id: targetTenantId,
+                name: cookieSess.user.display_name,
+                email: '',
+                role: globalMem.role_key,
+                region: cookieSess.user.country_code,
+                active: true,
+              },
+            },
+          };
+        }
+
         return {
-          tenantId: targetTenantId,
-          user: {
-            id: cookieSess.user.id,
-            tenant_id: targetTenantId,
-            name: cookieSess.user.display_name,
-            email: '',
-            role: globalMem.role_key,
-            region: cookieSess.user.country_code,
-            active: true,
+          ok: true,
+          ctx: {
+            tenantId: targetTenantId,
+            authMode: 'session',
+            mfaVerified: cookieSess.mfaVerified,
+            user: {
+              id: cookieSess.user.id,
+              tenant_id: targetTenantId,
+              name: cookieSess.user.display_name,
+              email: '',
+              role: globalMem.role_key,
+              region: cookieSess.user.country_code,
+              active: true,
+            },
           },
         };
       }
 
-      // Check active installation access grant for direct customers
+      // 3. Active installation access grant for direct customers
       const grant = db
         .prepare(
           `SELECT organisation_id FROM installation_access_grants
@@ -119,21 +282,33 @@ function resolveTenantContext(req: express.Request): AuthContext | null {
         .get(cookieSess.user.id, targetTenantId) as { organisation_id: string } | undefined;
       if (grant) {
         return {
-          tenantId: grant.organisation_id,
-          user: {
-            id: cookieSess.user.id,
-            tenant_id: grant.organisation_id,
-            name: cookieSess.user.display_name,
-            email: '',
-            role: 'customer',
-            region: cookieSess.user.country_code,
-            active: true,
+          ok: true,
+          ctx: {
+            tenantId: grant.organisation_id,
+            authMode: 'session',
+            mfaVerified: cookieSess.mfaVerified,
+            user: {
+              id: cookieSess.user.id,
+              tenant_id: grant.organisation_id,
+              name: cookieSess.user.display_name,
+              email: '',
+              role: 'customer',
+              region: cookieSess.user.country_code,
+              active: true,
+            },
           },
         };
       }
 
       if (explicitTenantHeader) {
-        return null;
+        return {
+          ok: false,
+          failure: {
+            status: 403,
+            code: 'TENANT_ACCESS_DENIED',
+            error: 'TENANT_ACCESS_DENIED: Authenticated user does not hold membership in the requested tenant.',
+          },
+        };
       }
     }
 
@@ -144,15 +319,32 @@ function resolveTenantContext(req: express.Request): AuthContext | null {
 
     const scopedTenant = anyGrant?.organisation_id || '__customer_unlinked__';
     return {
-      tenantId: scopedTenant,
-      user: {
-        id: cookieSess.user.id,
-        tenant_id: scopedTenant,
-        name: cookieSess.user.display_name,
-        email: '',
-        role: 'customer',
-        region: cookieSess.user.country_code,
-        active: true,
+      ok: true,
+      ctx: {
+        tenantId: scopedTenant,
+        authMode: 'session',
+        mfaVerified: cookieSess.mfaVerified,
+        user: {
+          id: cookieSess.user.id,
+          tenant_id: scopedTenant,
+          name: cookieSess.user.display_name,
+          email: '',
+          role: 'customer',
+          region: cookieSess.user.country_code,
+          active: true,
+        },
+      },
+    };
+  }
+
+  // Strictly block header-based persona impersonation in production or when explicitly disabled
+  if (!allowPersonaHeaderFallback()) {
+    return {
+      ok: false,
+      failure: {
+        status: 401,
+        code: 'AUTHENTICATION_REQUIRED',
+        error: 'AUTHENTICATION_REQUIRED: Sign in with a verified session cookie or Bearer token.',
       },
     };
   }
@@ -166,41 +358,74 @@ function resolveTenantContext(req: express.Request): AuthContext | null {
       .get(requestedUserId) as (Omit<TenantUser, 'active'> & { active: number }) | undefined;
 
     if (!userRow) {
-      return null;
+      return {
+        ok: false,
+        failure: {
+          status: 403,
+          code: 'TENANT_ACCESS_DENIED',
+          error: 'TENANT_ACCESS_DENIED: Invalid workspace actor.',
+        },
+      };
     }
 
     const isGlobalRole = userRow.role === 'platform_admin' || userRow.role === 'knowledge_curator';
     if (userRow.tenant_id === requestedTenantId || isGlobalRole) {
       return {
-        tenantId: requestedTenantId,
-        user: { ...userRow, active: true },
+        ok: true,
+        ctx: {
+          tenantId: requestedTenantId,
+          authMode: 'header_context',
+          mfaVerified: false,
+          user: { ...userRow, active: true },
+        },
       };
     }
-    // Cross-tenant attempt rejected!
-    return null;
+    return {
+      ok: false,
+      failure: {
+        status: 403,
+        code: 'TENANT_ACCESS_DENIED',
+        error: 'TENANT_ACCESS_DENIED: Authenticated user does not hold membership in the requested tenant.',
+      },
+    };
   }
 
-  // Default to first active user inside the requested tenant
+  // Default to first active user inside the requested tenant (dev/preview only)
   const fallbackUser = db
     .prepare('SELECT * FROM tenant_users WHERE tenant_id = ? AND active = 1 LIMIT 1')
     .get(requestedTenantId) as (Omit<TenantUser, 'active'> & { active: number }) | undefined;
 
-  if (!fallbackUser) return null;
+  if (!fallbackUser) {
+    return {
+      ok: false,
+      failure: {
+        status: 403,
+        code: 'TENANT_ACCESS_DENIED',
+        error: 'TENANT_ACCESS_DENIED: Requested tenant has no active user context.',
+      },
+    };
+  }
   return {
-    tenantId: requestedTenantId,
-    user: { ...fallbackUser, active: true },
+    ok: true,
+    ctx: {
+      tenantId: requestedTenantId,
+      authMode: 'header_context',
+      mfaVerified: false,
+      user: { ...fallbackUser, active: true },
+    },
   };
 }
 
 function requireAuth(req: express.Request, res: express.Response): AuthContext | null {
-  const ctx = resolveTenantContext(req);
-  if (!ctx) {
-    res.status(403).json({
-      error: 'TENANT_ACCESS_DENIED: Authenticated user does not hold membership in the requested tenant.',
+  const resolution = resolveTenantContext(req);
+  if (!resolution.ok) {
+    res.status(resolution.failure.status).json({
+      error: resolution.failure.error,
+      code: resolution.failure.code,
     });
     return null;
   }
-  return ctx;
+  return resolution.ctx;
 }
 
 function getActiveInstallationGrant(installationId: string, userId: string): { id: string; organisation_id: string } | undefined {
@@ -227,22 +452,36 @@ app.get('/api/context', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
-  const tenants = db.prepare('SELECT * FROM tenants ORDER BY name ASC').all().map((t: Record<string, unknown>) => ({
+  const isGlobalViewer =
+    ctx.authMode === 'header_context' ||
+    ctx.user.role === 'platform_admin' ||
+    ctx.user.role === 'knowledge_curator';
+
+  const tenantRows = isGlobalViewer
+    ? db.prepare('SELECT * FROM tenants ORDER BY name ASC').all()
+    : db.prepare('SELECT * FROM tenants WHERE id = ? ORDER BY name ASC').all(ctx.tenantId);
+
+  const tenants = tenantRows.map((t: Record<string, unknown>) => ({
     ...t,
     supported_languages: JSON.parse(String(t.supported_languages)),
     shadow_mode: Boolean(t.shadow_mode),
   }));
 
-  const tenantUsers = db
-    .prepare('SELECT * FROM tenant_users WHERE tenant_id = ? ORDER BY name ASC')
-    .all(ctx.tenantId)
-    .map((u: Record<string, unknown>) => ({ ...u, active: Boolean(u.active) }));
+  const tenantUsers =
+    ctx.user.role === 'customer'
+      ? []
+      : db
+          .prepare('SELECT * FROM tenant_users WHERE tenant_id = ? ORDER BY name ASC')
+          .all(ctx.tenantId)
+          .map((u: Record<string, unknown>) => ({ ...u, active: Boolean(u.active) }));
 
-  // Also return platform-wide curator/admin personas for governance testing
-  const platformUsers = db
-    .prepare(`SELECT * FROM tenant_users WHERE role IN ('platform_admin', 'knowledge_curator')`)
-    .all()
-    .map((u: Record<string, unknown>) => ({ ...u, active: Boolean(u.active) }));
+  const platformUsers =
+    ctx.authMode === 'header_context' || ctx.user.role === 'platform_admin'
+      ? db
+          .prepare(`SELECT * FROM tenant_users WHERE role IN ('platform_admin', 'knowledge_curator')`)
+          .all()
+          .map((u: Record<string, unknown>) => ({ ...u, active: Boolean(u.active) }))
+      : [];
 
   const mergedUsersMap = new Map<string, Record<string, unknown>>();
   for (const u of [...tenantUsers, ...platformUsers] as Array<Record<string, unknown>>) {
@@ -252,6 +491,8 @@ app.get('/api/context', (req, res) => {
   res.json({
     activeTenantId: ctx.tenantId,
     activeUser: ctx.user,
+    authMode: ctx.authMode,
+    mfaVerified: ctx.mfaVerified,
     tenants,
     users: Array.from(mergedUsersMap.values()),
   });
@@ -335,6 +576,124 @@ app.get('/api/installations', (req, res) => {
   }));
 
   res.json({ installations });
+});
+
+// Create Installation Digital Twin (enforces active_installations entitlement server-side)
+app.post('/api/installations', (req, res) => {
+  const ctx = requireAuth(req, res);
+  if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'installation provisioning')) return;
+  if (!['installer_principal', 'support_agent', 'platform_admin'].includes(ctx.user.role)) {
+    res.status(403).json({ error: 'Only Installer Principal or Support Agent may create installations.' });
+    return;
+  }
+
+  const instEntitlement = evaluateEntitlement({
+    scopeType: 'ORGANISATION',
+    scopeId: ctx.tenantId,
+    featureKey: 'active_installations',
+  });
+  if (!instEntitlement.enabled) {
+    metrics.increment('entitlement_denied');
+    res.status(402).json({
+      error: `SUBSCRIPTION_ENTITLEMENT_REQUIRED (BILL-010): Active installations limit reached or subscription inactive (${instEntitlement.reason}: ${instEntitlement.usage.current}/${instEntitlement.limit.value ?? 'unlimited'}).`,
+      entitlement: instEntitlement,
+    });
+    return;
+  }
+
+  const {
+    site_name,
+    customer_id,
+    city,
+    country,
+    latitude,
+    longitude,
+    timezone,
+    installed_capacity_kwp,
+    inverter_model_id,
+    battery_model_id,
+    panel_model_id,
+    battery_capacity_kwh,
+    battery_min_soc_pct,
+    system_derate_factor,
+  } = req.body as {
+    site_name?: string;
+    customer_id?: string;
+    city?: string;
+    country?: string;
+    latitude?: number;
+    longitude?: number;
+    timezone?: string;
+    installed_capacity_kwp?: number;
+    inverter_model_id?: string;
+    battery_model_id?: string;
+    panel_model_id?: string;
+    battery_capacity_kwh?: number;
+    battery_min_soc_pct?: number;
+    system_derate_factor?: number;
+  };
+
+  if (!site_name?.trim() || !installed_capacity_kwp || installed_capacity_kwp <= 0) {
+    res.status(400).json({ error: 'site_name and positive installed_capacity_kwp are required.' });
+    return;
+  }
+
+  const fallbackCustomer = db
+    .prepare('SELECT id FROM customers WHERE tenant_id = ? LIMIT 1')
+    .get(ctx.tenantId) as { id: string } | undefined;
+  const resolvedCustomerId = customer_id || fallbackCustomer?.id;
+  if (!resolvedCustomerId) {
+    res.status(400).json({ error: 'A valid customer_id in the active tenant is required.' });
+    return;
+  }
+
+  const defaultInverter = db.prepare(`SELECT id FROM equipment_models WHERE category = 'inverter' LIMIT 1`).get() as { id: string } | undefined;
+  const defaultBattery = db.prepare(`SELECT id FROM equipment_models WHERE category = 'battery' LIMIT 1`).get() as { id: string } | undefined;
+  const defaultPanel = db.prepare(`SELECT id FROM equipment_models WHERE category = 'panel' LIMIT 1`).get() as { id: string } | undefined;
+
+  const id = `inst_${crypto.randomUUID().slice(0, 8)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO installations (
+      id, tenant_id, customer_id, site_name, city, country, latitude, longitude, timezone,
+      installed_capacity_kwp, panel_model_id, inverter_model_id, battery_model_id,
+      string_topology, battery_capacity_kwh, battery_min_soc_pct, battery_roundtrip_eff,
+      system_derate_factor, commissioned_at, telemetry_mode, telemetry_status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.92, ?, ?, 'manual', 'healthy', ?)`
+  ).run(
+    id,
+    ctx.tenantId,
+    resolvedCustomerId,
+    site_name.trim(),
+    (city || 'Lagos').trim(),
+    (country || 'Nigeria').trim(),
+    Number(latitude ?? 6.5244),
+    Number(longitude ?? 3.3792),
+    (timezone || 'Africa/Lagos').trim(),
+    Number(installed_capacity_kwp),
+    panel_model_id || defaultPanel?.id || 'eq-ja-550w',
+    inverter_model_id || defaultInverter?.id || 'eq-deye-8k',
+    battery_model_id || defaultBattery?.id || 'eq-pylon-us5000',
+    JSON.stringify([{ mppt: 1, panels_in_series: 8, strings_in_parallel: 1, tilt_deg: 15, azimuth_deg: 180 }]),
+    Number(battery_capacity_kwh ?? 10),
+    Number(battery_min_soc_pct ?? 20),
+    Number(system_derate_factor ?? 0.8),
+    now,
+    now
+  );
+
+  recordAuditEvent({
+    tenant_id: ctx.tenantId,
+    actor_user_id: ctx.user.id,
+    actor_role: ctx.user.role,
+    action: 'INSTALLATION_CREATED',
+    resource_type: 'installation',
+    resource_id: id,
+    details: { site_name: site_name.trim(), installed_capacity_kwp },
+  });
+
+  res.status(201).json({ id, site_name: site_name.trim(), installed_capacity_kwp });
 });
 
 app.get('/api/installations/:id/performance', async (req, res) => {
@@ -952,12 +1311,13 @@ app.post('/api/cases', (req, res) => {
     }
   }
 
-  const { installation_id, channel, title, symptom_description, run_lyra_immediately } = req.body as {
+  const { installation_id, channel, title, symptom_description, run_lyra_immediately, attachments } = req.body as {
     installation_id: string;
     channel: 'web' | 'whatsapp' | 'email';
     title: string;
     symptom_description: string;
     run_lyra_immediately?: boolean;
+    attachments?: Array<{ name: string; type: string; size: number }>;
   };
 
   let effectiveTenantId = ctx.tenantId;
@@ -1001,10 +1361,25 @@ app.post('/api/cases', (req, res) => {
     ).run(scopedIdempotencyKey, effectiveTenantId, caseId, now);
   }
 
+  const safeAttachmentSummary =
+    Array.isArray(attachments) && attachments.length > 0
+      ? `\n\n[Attached offline evidence: ${attachments
+          .slice(0, 5)
+          .map((a) => `${String(a.name || 'file').slice(0, 80)} (${Math.round(Number(a.size || 0) / 1024)} KB)`)
+          .join(', ')}]`
+      : '';
+
   db.prepare(
     `INSERT INTO case_messages (id, tenant_id, case_id, sender_role, sender_name, body, evidence_tag, visibility, created_at)
      VALUES (?, ?, ?, 'customer', ?, ?, 'customer_reported_fact', 'customer_visible', ?)`
-  ).run(`msg_${crypto.randomUUID().slice(0, 8)}`, effectiveTenantId, caseId, ctx.user.name, symptom_description.trim(), now);
+  ).run(
+    `msg_${crypto.randomUUID().slice(0, 8)}`,
+    effectiveTenantId,
+    caseId,
+    ctx.user.name,
+    `${symptom_description.trim()}${safeAttachmentSummary}`,
+    now
+  );
 
   recordAuditEvent({
     tenant_id: effectiveTenantId,
@@ -1013,7 +1388,12 @@ app.post('/api/cases', (req, res) => {
     action: 'SUPPORT_CASE_CREATED',
     resource_type: 'support_case',
     resource_id: caseId,
-    details: { installation_id: inst.id, channel, idempotency_key: rawIdempotencyKey || null },
+    details: {
+      installation_id: inst.id,
+      channel,
+      idempotency_key: rawIdempotencyKey || null,
+      attachment_count: Array.isArray(attachments) ? attachments.length : 0,
+    },
   });
 
   if (run_lyra_immediately) {
@@ -1197,14 +1577,18 @@ app.post('/api/cases/:id/diagnose', async (req, res) => {
     ctx.user.role === 'customer'
       ? (db
           .prepare(
-            `SELECT sc.id, sc.tenant_id FROM support_cases sc
+            `SELECT sc.id, sc.tenant_id, sc.title, sc.symptom_description, sc.safety_flagged FROM support_cases sc
              JOIN installation_access_grants g ON g.installation_id = sc.installation_id
              WHERE sc.id = ? AND g.user_id = ? AND g.status = 'ACTIVE'`
           )
-          .get(req.params.id, ctx.user.id) as { id: string; tenant_id: string } | undefined)
+          .get(req.params.id, ctx.user.id) as
+          | { id: string; tenant_id: string; title: string; symptom_description: string; safety_flagged: number }
+          | undefined)
       : (db
-          .prepare('SELECT id, tenant_id FROM support_cases WHERE id = ? AND tenant_id = ?')
-          .get(req.params.id, ctx.tenantId) as { id: string; tenant_id: string } | undefined);
+          .prepare('SELECT id, tenant_id, title, symptom_description, safety_flagged FROM support_cases WHERE id = ? AND tenant_id = ?')
+          .get(req.params.id, ctx.tenantId) as
+          | { id: string; tenant_id: string; title: string; symptom_description: string; safety_flagged: number }
+          | undefined);
 
   if (!sc) {
     res.status(ctx.user.role === 'customer' ? 403 : 404).json({
@@ -1216,6 +1600,29 @@ app.post('/api/cases/:id/diagnose', async (req, res) => {
     return;
   }
 
+  // PLATFORM_POLICY.md & Section 17 Principle #10:
+  // Safety-flagged or hazard-indicating cases ALWAYS bypass commercial billing limits.
+  const isSafetyCase = Boolean(sc.safety_flagged) || hasCriticalSafetyIndicators(`${sc.title} ${sc.symptom_description}`);
+  const usageScopeType = ctx.user.role === 'customer' ? 'CUSTOMER' : 'ORGANISATION';
+  const usageScopeId = ctx.user.role === 'customer' ? ctx.user.id : sc.tenant_id;
+  const usageFeatureKey = ctx.user.role === 'customer' ? 'customer_lyra' : 'lyra_diagnostics';
+
+  if (!isSafetyCase) {
+    const lyraEnt = evaluateEntitlement({
+      scopeType: usageScopeType,
+      scopeId: usageScopeId,
+      featureKey: usageFeatureKey,
+    });
+    if (!lyraEnt.enabled) {
+      metrics.increment('entitlement_denied');
+      res.status(402).json({
+        error: `SUBSCRIPTION_ENTITLEMENT_REQUIRED (BILL-010): Monthly LYRA diagnostic quota reached or subscription inactive (${lyraEnt.reason}: ${lyraEnt.usage.current}/${lyraEnt.limit.value ?? 'unlimited'}). Safety escalations remain unconditionally permitted.`,
+        entitlement: lyraEnt,
+      });
+      return;
+    }
+  }
+
   try {
     const result = await runLyraDiagnostic({
       caseId: sc.id,
@@ -1223,6 +1630,20 @@ app.post('/api/cases/:id/diagnose', async (req, res) => {
       actorUserId: ctx.user.id,
       actorRole: ctx.user.role,
     });
+
+    if (result.diagnosticRun?.safety_triggered) {
+      metrics.increment('lyra_safety_escalations');
+    } else if (result.diagnosticRun?.id) {
+      recordFeatureUsage({
+        scopeType: usageScopeType,
+        scopeId: usageScopeId,
+        featureKey: usageFeatureKey,
+        quantity: 1,
+        unit: 'runs',
+        sourceEventId: `diag:${result.diagnosticRun.id}`,
+      });
+    }
+
     res.json(result);
   } catch (err) {
     res.status(502).json({
@@ -1231,8 +1652,8 @@ app.post('/api/cases/:id/diagnose', async (req, res) => {
   }
 });
 
-// Shadow Mode Human Approval Gate (AI-010)
-app.post('/api/cases/:id/approve-draft', (req, res) => {
+// Shadow Mode Human Approval Gate (AI-010) + Optional Sendchamp Customer Dispatch
+app.post('/api/cases/:id/approve-draft', async (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
@@ -1243,10 +1664,11 @@ app.post('/api/cases/:id/approve-draft', (req, res) => {
     return;
   }
 
-  const { diagnostic_run_id, edited_message, decision } = req.body as {
+  const { diagnostic_run_id, edited_message, decision, deliver_to_customer } = req.body as {
     diagnostic_run_id: string;
     edited_message?: string;
     decision: 'approved' | 'rejected';
+    deliver_to_customer?: boolean;
   };
 
   const run = db
@@ -1267,6 +1689,10 @@ app.post('/api/cases/:id/approve-draft', (req, res) => {
     `UPDATE diagnostic_runs SET approval_status = ?, approved_by = ?, approved_at = ?, customer_draft = ? WHERE id = ?`
   ).run(decision, ctx.user.id, now, finalText, run.id);
 
+  let deliverySummary: { attempted: boolean; channel?: string; status?: string; provider_reference?: string | null } = {
+    attempted: false,
+  };
+
   if (decision === 'approved') {
     db.prepare(
       `INSERT INTO case_messages (id, tenant_id, case_id, sender_role, sender_name, body, evidence_tag, visibility, created_at)
@@ -1281,6 +1707,73 @@ app.post('/api/cases/:id/approve-draft', (req, res) => {
     );
 
     db.prepare(`UPDATE support_cases SET state = 'SAFE_RESOLUTION', updated_at = ? WHERE id = ?`).run(now, req.params.id);
+
+    if (deliver_to_customer !== false && isSendchampConfigured()) {
+      const caseCustomer = db
+        .prepare(
+          `SELECT sc.title, c.name as customer_name, c.contact_channel, c.contact_handle
+           FROM support_cases sc
+           JOIN customers c ON c.id = sc.customer_id
+           WHERE sc.id = ? AND sc.tenant_id = ?`
+        )
+        .get(req.params.id, ctx.tenantId) as
+        | { title: string; customer_name: string; contact_channel: string; contact_handle: string }
+        | undefined;
+
+      if (caseCustomer?.contact_handle) {
+        const dispatchCtx = {
+          tenantId: ctx.tenantId,
+          actorUserId: ctx.user.id,
+          relatedResourceType: 'support_case',
+          relatedResourceId: req.params.id,
+        };
+        try {
+          if (caseCustomer.contact_channel === 'whatsapp') {
+            const waRes = await sendWhatsAppText(
+              { recipient: caseCustomer.contact_handle, message: finalText },
+              dispatchCtx
+            );
+            deliverySummary = {
+              attempted: true,
+              channel: 'whatsapp_text',
+              status: waRes.status,
+              provider_reference: waRes.providerReference,
+            };
+          } else if (isValidEmail(caseCustomer.contact_handle)) {
+            const emRes = await sendEmail(
+              {
+                to: { email: caseCustomer.contact_handle, name: caseCustomer.customer_name },
+                subject: `Solar Support Update: ${caseCustomer.title}`,
+                body: buildTransactionalEmailHtml({
+                  heading: caseCustomer.title,
+                  greeting: `Hello ${caseCustomer.customer_name},`,
+                  bodyParagraphs: finalText.split(/\n+/).filter(Boolean),
+                  footerNote: 'Sent by LYRA Technical Support after human engineer review.',
+                }),
+                bodyType: 'text/html',
+              },
+              dispatchCtx
+            );
+            deliverySummary = {
+              attempted: true,
+              channel: 'email',
+              status: emRes.status,
+              provider_reference: emRes.providerReference,
+            };
+          } else {
+            const smsRes = await sendSms({ to: caseCustomer.contact_handle, message: finalText.slice(0, 1500) }, dispatchCtx);
+            deliverySummary = {
+              attempted: true,
+              channel: 'sms',
+              status: smsRes.status,
+              provider_reference: smsRes.providerReference,
+            };
+          }
+        } catch {
+          deliverySummary = { attempted: true, channel: caseCustomer.contact_channel, status: 'FAILED' };
+        }
+      }
+    }
   }
 
   recordAuditEvent({
@@ -1290,10 +1783,14 @@ app.post('/api/cases/:id/approve-draft', (req, res) => {
     action: decision === 'approved' ? 'SHADOW_DRAFT_APPROVED' : 'SHADOW_DRAFT_REJECTED',
     resource_type: 'diagnostic_run',
     resource_id: run.id,
-    details: { case_id: req.params.id, edited: Boolean(edited_message && edited_message !== run.customer_draft) },
+    details: {
+      case_id: req.params.id,
+      edited: Boolean(edited_message && edited_message !== run.customer_draft),
+      delivery: deliverySummary,
+    },
   });
 
-  res.json({ ok: true, approval_status: decision });
+  res.json({ ok: true, approval_status: decision, delivery: deliverySummary });
 });
 
 // 6. Field Operations & Work Orders (FSM-001..004, TEN-005 Technician Scoping, TEN-007 Customer Exclusion)
@@ -1449,7 +1946,7 @@ app.get('/api/telemetry/integrations', (req, res) => {
   if (!ctx) return;
   if (rejectIfCustomer(ctx, res, 'telemetry integrations')) return;
 
-  const integrations = db
+  const rawIntegrations = db
     .prepare(
       `SELECT ti.*, i.site_name
        FROM telemetry_integrations ti
@@ -1457,7 +1954,12 @@ app.get('/api/telemetry/integrations', (req, res) => {
        WHERE ti.tenant_id = ?
        ORDER BY i.site_name ASC`
     )
-    .all(ctx.tenantId);
+    .all(ctx.tenantId) as Array<Record<string, unknown> & { id: string }>;
+
+  const integrations = rawIntegrations.map((intg) => ({
+    ...intg,
+    transport_config: getRedactedTransportConfig(intg.id),
+  }));
 
   const alerts = db
     .prepare(
@@ -1469,7 +1971,25 @@ app.get('/api/telemetry/integrations', (req, res) => {
     )
     .all(ctx.tenantId);
 
-  res.json({ integrations, alerts });
+  res.json({
+    integrations,
+    alerts,
+    runtime: {
+      mqtt_broker: getMqttBrokerStatus(),
+      cloud_poller: getCloudPollerStatus(),
+    },
+  });
+});
+
+app.get('/api/telemetry/runtime-status', (req, res) => {
+  const ctx = requireAuth(req, res);
+  if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'telemetry runtime status')) return;
+
+  res.json({
+    mqtt_broker: getMqttBrokerStatus(),
+    cloud_poller: getCloudPollerStatus(),
+  });
 });
 
 app.post('/api/telemetry/integrations', (req, res) => {
@@ -1550,7 +2070,113 @@ app.post('/api/telemetry/integrations', (req, res) => {
     details: { adapter_type, device_serial: serial, mqtt_topic_acl: topicAcl },
   });
 
+  refreshMqttSubscriptions();
+
   res.status(201).json({ id, mqtt_topic_acl: topicAcl, credential_fingerprint: fingerprint });
+});
+
+app.put('/api/telemetry/integrations/:id/transport-config', (req, res) => {
+  const ctx = requireAuth(req, res);
+  if (!ctx) return;
+
+  if (!['installer_principal', 'platform_admin'].includes(ctx.user.role)) {
+    res.status(403).json({
+      error: 'Only Installer Principal or Platform Admin may configure vendor cloud or Modbus transport settings.',
+    });
+    return;
+  }
+
+  const integration = db
+    .prepare('SELECT id, adapter_type FROM telemetry_integrations WHERE id = ? AND tenant_id = ?')
+    .get(req.params.id, ctx.tenantId) as { id: string; adapter_type: string } | undefined;
+
+  if (!integration) {
+    res.status(404).json({ error: 'Telemetry integration not found in active tenant.' });
+    return;
+  }
+
+  const {
+    cloud_base_url,
+    vendor_site_id,
+    vendor_device_sn,
+    modbus_unit_id,
+    mqtt_command_topic,
+    poll_enabled,
+    polling_interval_sec,
+    credentials,
+  } = req.body as {
+    cloud_base_url?: string | null;
+    vendor_site_id?: string | null;
+    vendor_device_sn?: string | null;
+    modbus_unit_id?: number;
+    mqtt_command_topic?: string | null;
+    poll_enabled?: boolean;
+    polling_interval_sec?: number;
+    credentials?: {
+      accessToken?: string;
+      appId?: string;
+      appSecret?: string;
+      email?: string;
+      passwordSha256?: string;
+    } | null;
+  };
+
+  if (polling_interval_sec !== undefined) {
+    const interval = Number(polling_interval_sec);
+    if (!Number.isInteger(interval) || interval < 15 || interval > 3600) {
+      res.status(400).json({ error: 'polling_interval_sec must be an integer between 15 and 3600 seconds.' });
+      return;
+    }
+    db.prepare('UPDATE telemetry_integrations SET polling_interval_sec = ? WHERE id = ?').run(interval, integration.id);
+  }
+
+  try {
+    const transportConfig = upsertIntegrationTransportConfig({
+      integrationId: integration.id,
+      tenantId: ctx.tenantId,
+      adapterType: integration.adapter_type,
+      actorUserId: ctx.user.id,
+      actorRole: ctx.user.role,
+      cloudBaseUrl: cloud_base_url,
+      vendorSiteId: vendor_site_id,
+      vendorDeviceSn: vendor_device_sn,
+      modbusUnitId: modbus_unit_id,
+      mqttCommandTopic: mqtt_command_topic,
+      pollEnabled: poll_enabled,
+      credentials,
+    });
+    refreshMqttSubscriptions();
+    res.json({ ok: true, transport_config: transportConfig });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid transport configuration.' });
+  }
+});
+
+app.post('/api/telemetry/integrations/:id/poll-now', async (req, res) => {
+  const ctx = requireAuth(req, res);
+  if (!ctx) return;
+  if (rejectIfCustomer(ctx, res, 'inverter cloud polling')) return;
+
+  const integration = db
+    .prepare('SELECT id FROM telemetry_integrations WHERE id = ? AND tenant_id = ?')
+    .get(req.params.id, ctx.tenantId) as { id: string } | undefined;
+
+  if (!integration) {
+    res.status(404).json({ error: 'Telemetry integration not found in active tenant.' });
+    return;
+  }
+
+  try {
+    const result = await pollSingleIntegration(integration.id, {
+      force: true,
+      actorUserId: ctx.user.id,
+      actorRole: ctx.user.role,
+    });
+    const statusCode = result.status === 'ERROR' ? 502 : 200;
+    res.status(statusCode).json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Cloud poll failed.' });
+  }
 });
 
 app.post('/api/telemetry/ingest', (req, res) => {
@@ -1888,33 +2514,14 @@ app.patch('/api/operations/maintenance/:id/complete', (req, res) => {
 });
 
 // 10. Phase 6: Controlled Remote Configuration Command Protocol (Section 6.6)
-const REMOTE_PARAM_BOUNDS: Record<string, { min: number; max: number; unit: string; source: string }> = {
-  grid_charge_reserve_soc_pct: {
-    min: 10,
-    max: 50,
-    unit: '%',
-    source: 'Manufacturer LFP Reserve Policy (10%–50%)',
-  },
-  max_grid_charge_current_a: {
-    min: 10,
-    max: 80,
-    unit: 'A',
-    source: 'Deye/Pylontech Charge Envelope (10A–80A)',
-  },
-  bulk_charge_voltage_v: {
-    min: 52.0,
-    max: 53.5,
-    unit: 'V',
-    source: 'Pylontech US5000 BMS OVP Ceiling (<= 53.5V)',
-  },
-};
+const REMOTE_PARAM_BOUNDS = REMOTE_PARAM_SPECS;
 
 app.get('/api/remote-commands', (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
   if (rejectIfCustomer(ctx, res, 'remote inverter commands')) return;
 
-  const commands = db
+  const rawCommands = db
     .prepare(
       `SELECT rc.*, i.site_name
        FROM remote_commands rc
@@ -1922,7 +2529,13 @@ app.get('/api/remote-commands', (req, res) => {
        WHERE rc.tenant_id = ?
        ORDER BY rc.created_at DESC`
     )
-    .all(ctx.tenantId);
+    .all(ctx.tenantId) as Array<Record<string, unknown> & { id: string }>;
+
+  const dispatchesByCmd = listCommandDispatches(rawCommands.map((c) => c.id));
+  const commands = rawCommands.map((cmd) => ({
+    ...cmd,
+    dispatches: dispatchesByCmd.get(cmd.id) || [],
+  }));
 
   res.json({ commands, permittedParameters: REMOTE_PARAM_BOUNDS });
 });
@@ -2006,7 +2619,7 @@ app.post('/api/remote-commands', (req, res) => {
   res.status(201).json({ id, status: 'proposed', policy_validation_status: 'passed' });
 });
 
-app.post('/api/remote-commands/:id/decide', (req, res) => {
+app.post('/api/remote-commands/:id/decide', async (req, res) => {
   const ctx = requireAuth(req, res);
   if (!ctx) return;
 
@@ -2017,10 +2630,31 @@ app.post('/api/remote-commands/:id/decide', (req, res) => {
     return;
   }
 
+  // Enforce step-up MFA on L2 remote inverter parameter execution when required or enrolled
+  if (ctx.authMode === 'session' && (isAdminMfaRequired() || hasEnabledMfa(ctx.user.id)) && !ctx.mfaVerified) {
+    res.status(403).json({
+      error: 'MFA_VERIFICATION_REQUIRED (OD-06): Remote L2 inverter parameter control requires a TOTP MFA-verified session.',
+      code: 'MFA_VERIFICATION_REQUIRED',
+    });
+    return;
+  }
+
   const cmd = db
     .prepare('SELECT * FROM remote_commands WHERE id = ? AND tenant_id = ?')
     .get(req.params.id, ctx.tenantId) as
-    | { id: string; status: string; policy_validation_status: string; parameter_name: string; proposed_value: string; rollback_value: string }
+    | {
+        id: string;
+        tenant_id: string;
+        installation_id: string;
+        status: string;
+        policy_validation_status: string;
+        parameter_name: string;
+        current_value: string;
+        proposed_value: string;
+        unit: string;
+        idempotency_key: string;
+        rollback_value: string | null;
+      }
     | undefined;
 
   if (!cmd) {
@@ -2040,34 +2674,104 @@ app.post('/api/remote-commands/:id/decide', (req, res) => {
       res.json({ ok: true, idempotent: true, status: 'executed' });
       return;
     }
-    db.prepare(
-      `UPDATE remote_commands SET status = 'executed', approved_by = ?, executed_at = ? WHERE id = ?`
-    ).run(ctx.user.id, now, cmd.id);
-    recordAuditEvent({
-      tenant_id: ctx.tenantId,
-      actor_user_id: ctx.user.id,
-      actor_role: ctx.user.role,
-      action: 'REMOTE_COMMAND_EXECUTED',
-      resource_type: 'remote_command',
-      resource_id: cmd.id,
-      details: { parameter: cmd.parameter_name, applied_value: cmd.proposed_value },
+
+    const dispatch = await dispatchRemoteCommandToHardware({
+      command: cmd,
+      action: 'execute',
+      actorUserId: ctx.user.id,
+      actorRole: ctx.user.role,
     });
-    res.json({ ok: true, status: 'executed' });
+
+    if (dispatch.delivered) {
+      db.prepare(
+        `UPDATE remote_commands SET status = 'executed', approved_by = ?, executed_at = ? WHERE id = ?`
+      ).run(ctx.user.id, now, cmd.id);
+      res.json({ ok: true, status: 'executed', hardware_dispatch: dispatch });
+      return;
+    }
+
+    if (dispatch.delivery_status === 'FAILED') {
+      db.prepare(`UPDATE remote_commands SET status = 'dispatch_failed', approved_by = ? WHERE id = ?`).run(
+        ctx.user.id,
+        cmd.id
+      );
+      res.status(502).json({
+        ok: false,
+        status: 'dispatch_failed',
+        error: dispatch.error || 'Physical hardware dispatch failed.',
+        hardware_dispatch: dispatch,
+      });
+      return;
+    }
+
+    // UNCONFIGURED transport: never falsely mark command executed
+    db.prepare(`UPDATE remote_commands SET status = 'approved', approved_by = ? WHERE id = ?`).run(ctx.user.id, cmd.id);
+    if (dispatch.strict_rejected) {
+      res.status(503).json({
+        ok: false,
+        code: 'HARDWARE_TRANSPORT_NOT_CONFIGURED',
+        status: 'approved',
+        error: dispatch.error || 'Live MQTT broker or inverter cloud credentials are not configured.',
+        hardware_dispatch: dispatch,
+      });
+      return;
+    }
+    res.status(202).json({
+      ok: true,
+      status: 'approved',
+      message:
+        'Approved and Modbus/vendor payload audited, awaiting live MQTT broker or inverter cloud credentials for physical execution.',
+      hardware_dispatch: dispatch,
+    });
     return;
   }
 
   if (action === 'rollback') {
-    db.prepare(`UPDATE remote_commands SET status = 'rolled_back' WHERE id = ?`).run(cmd.id);
-    recordAuditEvent({
-      tenant_id: ctx.tenantId,
-      actor_user_id: ctx.user.id,
-      actor_role: ctx.user.role,
-      action: 'REMOTE_COMMAND_ROLLED_BACK',
-      resource_type: 'remote_command',
-      resource_id: cmd.id,
-      details: { parameter: cmd.parameter_name, restored_value: cmd.rollback_value },
+    if (cmd.status !== 'executed') {
+      res.status(400).json({ error: 'Only executed commands can be rolled back to hardware.' });
+      return;
+    }
+
+    const dispatch = await dispatchRemoteCommandToHardware({
+      command: cmd,
+      action: 'rollback',
+      actorUserId: ctx.user.id,
+      actorRole: ctx.user.role,
     });
-    res.json({ ok: true, status: 'rolled_back' });
+
+    if (dispatch.delivered) {
+      db.prepare(`UPDATE remote_commands SET status = 'rolled_back' WHERE id = ?`).run(cmd.id);
+      res.json({ ok: true, status: 'rolled_back', hardware_dispatch: dispatch });
+      return;
+    }
+
+    if (dispatch.delivery_status === 'FAILED') {
+      res.status(502).json({
+        ok: false,
+        status: cmd.status,
+        error: dispatch.error || 'Physical hardware rollback failed.',
+        hardware_dispatch: dispatch,
+      });
+      return;
+    }
+
+    if (dispatch.strict_rejected) {
+      res.status(503).json({
+        ok: false,
+        code: 'HARDWARE_TRANSPORT_NOT_CONFIGURED',
+        status: cmd.status,
+        error: dispatch.error || 'Live hardware transport is not configured for rollback.',
+        hardware_dispatch: dispatch,
+      });
+      return;
+    }
+
+    res.status(202).json({
+      ok: false,
+      status: cmd.status,
+      message: 'Rollback frame audited; configure live MQTT broker or vendor cloud credentials to restore physical hardware.',
+      hardware_dispatch: dispatch,
+    });
     return;
   }
 
@@ -2097,7 +2801,7 @@ registerV1Routes(app);
 registerAdminRoutes(app);
 
 // Vite Dev Middleware or Production Static Serving on Port 3000
-async function startServer(): Promise<void> {
+export async function startServer(): Promise<http.Server> {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
@@ -2118,13 +2822,51 @@ async function startServer(): Promise<void> {
     });
   }
 
-  const PORT = 3000;
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Solar Performance Intelligence server listening on http://0.0.0.0:${PORT}`);
+  // Start automated subscription lifecycle, outbox consumer, Web Push, live MQTT broker & inverter cloud poller workers
+  startLifecycleWorker();
+  startOutboxWorker();
+  startPushWorker();
+  startMqttBrokerClient();
+  startInverterCloudPoller();
+
+  const PORT = Number(process.env.PORT || 3000);
+  await new Promise<void>((resolve) => {
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      logger.info('SERVER_LISTENING', {
+        url: `http://0.0.0.0:${PORT}`,
+        mode: process.env.NODE_ENV || 'development',
+      });
+      resolve();
+    });
   });
+
+  const gracefulShutdown = (signal: string) => {
+    logger.info('SERVER_SHUTDOWN_INITIATED', { signal });
+    stopLifecycleWorker();
+    stopOutboxWorker();
+    stopPushWorker();
+    stopMqttBrokerClient();
+    stopInverterCloudPoller();
+    httpServer.close(() => {
+      closeDatabase();
+      logger.info('SERVER_SHUTDOWN_COMPLETE', { signal });
+      process.exit(0);
+    });
+    setTimeout(() => {
+      closeDatabase();
+      process.exit(1);
+    }, 8000).unref();
+  };
+
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+
+  return httpServer;
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (process.env.SKIP_SERVER_LISTEN !== 'true') {
+  startServer().catch((err) => {
+    logger.error('SERVER_START_FAILED', { error: err instanceof Error ? err.message : String(err) });
+    process.exit(1);
+  });
+}

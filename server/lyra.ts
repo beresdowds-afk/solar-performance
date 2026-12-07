@@ -51,6 +51,10 @@ const PROHIBITED_INSTRUCTION_PATTERNS: RegExp[] = [
   /(re-?wire|alter\s+wiring|test\s+live\s+circuit|use\s+a\s+multimeter\s+inside)/i,
 ];
 
+export function hasCriticalSafetyIndicators(text: string): boolean {
+  return CRITICAL_SAFETY_PATTERNS.some((rule) => rule.pattern.test(text));
+}
+
 function evaluateDeterministicSafety(text: string, latestFaultCode: string | null): {
   triggered: boolean;
   reason: string | null;

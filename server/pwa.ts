@@ -1,16 +1,28 @@
 import crypto from 'node:crypto';
+import { resolveRequiredSecret } from './config.ts';
 import { db } from './db.ts';
 
-const PUSH_KEY = process.env.PUSH_ENCRYPTION_KEY
-  ? crypto.createHash('sha256').update(process.env.PUSH_ENCRYPTION_KEY).digest()
-  : crypto.randomBytes(32);
+function getPushEncryptionKey(): Buffer {
+  return crypto.createHash('sha256').update(resolveRequiredSecret('PUSH_ENCRYPTION_KEY')).digest();
+}
 
 export function encryptSensitivePushField(plaintext: string): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', PUSH_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getPushEncryptionKey(), iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+}
+
+export function decryptSensitivePushField(ciphertext: string): string {
+  const parts = ciphertext.split(':');
+  if (parts.length !== 3) {
+    throw new Error('INVALID_ENCRYPTED_PUSH_FIELD');
+  }
+  const [ivHex, tagHex, encHex] = parts;
+  const decipher = crypto.createDecipheriv('aes-256-gcm', getPushEncryptionKey(), Buffer.from(ivHex, 'hex'));
+  decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+  return Buffer.concat([decipher.update(Buffer.from(encHex, 'hex')), decipher.final()]).toString('utf8');
 }
 
 export interface ResolvedPwaConfig {

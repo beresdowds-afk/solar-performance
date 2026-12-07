@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { db, recordAuditEvent } from './db.ts';
 import { calculatePvExpectedOutput } from './engineering.ts';
+import { enqueueOrgAlertPushNotifications } from './webPush.ts';
 import type { AdapterType, TelemetryQualityFlag, UserRole } from './types.ts';
 
 export interface CanonicalTelemetryInput {
@@ -248,6 +249,21 @@ export function ingestAdapterTelemetry(params: {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`
     ).run(alertId, params.tenantId, integration.installation_id, alertType, severity, metric, observed, threshold, msg, nowIso);
     alertsRaised.push(alertId);
+
+    // Enqueue encrypted VAPID Web Push alert for subscribed members of this organisation
+    try {
+      enqueueOrgAlertPushNotifications({
+        tenantId: params.tenantId,
+        title: `${severity === 'critical' ? 'Critical Solar Alert' : 'Solar Performance Warning'}: ${alertType.replace(/_/g, ' ')}`,
+        body: msg,
+        severity,
+        category: 'solar_alert',
+        url: '/?tab=telemetry',
+        data: { alert_id: alertId, installation_id: integration.installation_id, alert_type: alertType },
+      });
+    } catch {
+      // Non-blocking push queue enqueue
+    }
   };
 
   if (normalized.inverter_temp_c !== null && normalized.inverter_temp_c >= 44) {

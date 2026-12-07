@@ -8,9 +8,11 @@ import {
   CreditCard,
   Globe,
   Lock,
+  MessageSquare,
   Plus,
   RefreshCw,
   Search,
+  Send,
   ShieldAlert,
   Smartphone,
   Users,
@@ -25,7 +27,83 @@ interface SuperAdminViewProps {
   onRefreshContext: () => Promise<void>;
 }
 
-type AdminSubTab = 'overview' | 'tenants' | 'users' | 'billing' | 'safety';
+type AdminSubTab = 'overview' | 'tenants' | 'users' | 'billing' | 'safety' | 'messaging';
+
+interface SendchampOverviewData {
+  provider: {
+    provider: string;
+    configured: boolean;
+    base_url: string;
+    endpoints: Record<string, string>;
+    channels: {
+      sms: { ready: boolean; sender_name: string; route: string };
+      email: { ready: boolean; from_address: string; from_name: string };
+      whatsapp: { ready: boolean; sender_configured: boolean; sender_masked: string | null };
+      otp: { ready: boolean; sender: string };
+    };
+  };
+  stats: Array<{ channel: string; status: string; count: number }>;
+  deliveries: Array<{
+    id: string;
+    channel: string;
+    endpoint: string;
+    recipient: string;
+    subject_or_template: string | null;
+    status: string;
+    provider_reference: string | null;
+    http_status: number | null;
+    error_message: string | null;
+    created_at: string;
+  }>;
+}
+
+interface AdminPaymentProvidersData {
+  mode: 'test' | 'live';
+  providers: {
+    paystack: {
+      id: 'paystack';
+      label: string;
+      configured: boolean;
+      key_mode_mismatch: boolean;
+      mode: 'test' | 'live';
+      api_base_url: string;
+      webhook_url: string;
+      signature_scheme: string;
+    };
+    opay: {
+      id: 'opay';
+      label: string;
+      configured: boolean;
+      mode: 'test' | 'live';
+      api_base_url: string;
+      merchant_id_masked: string | null;
+      webhook_url: string;
+      signature_scheme: string;
+    };
+  };
+  transaction_stats: Array<{ provider: string; status: string; count: number; total_minor: number }>;
+}
+
+interface AdminInfraStatusData {
+  web_push: {
+    configured: boolean;
+    ephemeral_dev_key: boolean;
+    subject: string;
+    active_subscriptions: number;
+    pending_queue: number;
+    delivered_24h: number;
+  };
+  go54_domains: {
+    provider: string;
+    label: string;
+    reseller_api_configured: boolean;
+    cpanel_dns_tls_configured: boolean;
+    api_base_url: string;
+    nameservers: string[];
+    edge_cname_target: string;
+    tls_provisioning_mode: string;
+  };
+}
 
 interface AdminOverviewData {
   actor: {
@@ -216,6 +294,52 @@ interface AdminKnowledgeRow {
   model_number: string;
 }
 
+interface AdminGovernanceStatusData {
+  policies: Array<{
+    policy_key: string;
+    decision_id: string;
+    title: string;
+    status: string;
+    updated_at: string;
+  }>;
+  privacy_requests: Array<{
+    id: string;
+    user_id: string;
+    request_type: string;
+    jurisdiction: string;
+    status: string;
+    sla_due_at: string;
+    requested_at: string;
+    completed_at: string | null;
+  }>;
+  retention_runs: Array<{
+    id: string;
+    trigger_source: string;
+    sessions_purged: number;
+    challenges_purged: number;
+    weather_cache_purged: number;
+    push_logs_purged: number;
+    executed_at: string;
+  }>;
+  trial_claims_count: number;
+  outbox: {
+    counts: { pending: number; dead_letter: number; published: number };
+    webhook_endpoints: Array<{ id: string; target_url: string; event_filters_json: string; created_at: string }>;
+  };
+  demo_data: {
+    seed_demo_data_enabled: boolean;
+    demo_data_present: boolean;
+    counts: {
+      demo_tenants: number;
+      demo_installations: number;
+      demo_telemetry_points: number;
+      demo_cases: number;
+      demo_work_orders: number;
+      production_plans: number;
+    };
+  };
+}
+
 const ALL_ROLES: UserRole[] = [
   'platform_admin',
   'knowledge_curator',
@@ -262,6 +386,20 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   const [auditEvents, setAuditEvents] = useState<AdminAuditRow[]>([]);
   const [safetyRuns, setSafetyRuns] = useState<AdminSafetyRunRow[]>([]);
   const [knowledgeDocs, setKnowledgeDocs] = useState<AdminKnowledgeRow[]>([]);
+  const [messagingOverview, setMessagingOverview] = useState<SendchampOverviewData | null>(null);
+  const [paymentProvidersAdmin, setPaymentProvidersAdmin] = useState<AdminPaymentProvidersData | null>(null);
+  const [infraStatus, setInfraStatus] = useState<AdminInfraStatusData | null>(null);
+  const [governanceStatus, setGovernanceStatus] = useState<AdminGovernanceStatusData | null>(null);
+  const [webhookUrlDraft, setWebhookUrlDraft] = useState('');
+  const [demoPurgeConfirm, setDemoPurgeConfirm] = useState('');
+
+  // Sendchamp test dispatch form state
+  const [msgAction, setMsgAction] = useState<'sms' | 'email' | 'whatsapp_text' | 'whatsapp_template' | 'otp_create'>('sms');
+  const [msgRecipient, setMsgRecipient] = useState('');
+  const [msgSubject, setMsgSubject] = useState('');
+  const [msgBody, setMsgBody] = useState('');
+  const [msgTemplateCode, setMsgTemplateCode] = useState('');
+  const [msgOtpChannel, setMsgOtpChannel] = useState<'sms' | 'whatsapp' | 'email'>('sms');
 
   // Filters & drafts
   const [tenantSearch, setTenantSearch] = useState('');
@@ -284,7 +422,7 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       const ov = await apiFetch<{ data: AdminOverviewData }>('/api/v1/admin/overview');
       setOverview(ov.data);
 
-      const [tRes, uRes, bRes, dRes, sRes] = await Promise.all([
+      const [tRes, uRes, bRes, dRes, sRes, mRes, pRes, iRes, gRes] = await Promise.all([
         apiFetch<{ data: { tenants: AdminTenantRow[] } }>('/api/v1/admin/tenants'),
         apiFetch<{ data: { users: AdminUserRow[] } }>('/api/v1/admin/users'),
         apiFetch<{
@@ -303,6 +441,10 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
             knowledge_docs: AdminKnowledgeRow[];
           };
         }>('/api/v1/admin/audit-safety'),
+        apiFetch<{ data: SendchampOverviewData }>('/api/v1/admin/messaging/overview').catch(() => null),
+        apiFetch<{ data: AdminPaymentProvidersData }>('/api/v1/admin/payments/providers').catch(() => null),
+        apiFetch<{ data: AdminInfraStatusData }>('/api/v1/admin/infrastructure/status').catch(() => null),
+        apiFetch<{ data: AdminGovernanceStatusData }>('/api/v1/admin/governance/status').catch(() => null),
       ]);
 
       setTenants(tRes.data.tenants);
@@ -321,6 +463,18 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       setAuditEvents(sRes.data.audit_events);
       setSafetyRuns(sRes.data.safety_runs);
       setKnowledgeDocs(sRes.data.knowledge_docs);
+      if (mRes?.data) {
+        setMessagingOverview(mRes.data);
+      }
+      if (pRes?.data) {
+        setPaymentProvidersAdmin(pRes.data);
+      }
+      if (iRes?.data) {
+        setInfraStatus(iRes.data);
+      }
+      if (gRes?.data) {
+        setGovernanceStatus(gRes.data);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load Super Admin Portal.';
       if (msg.toLowerCase().includes('platform_admin') || msg.toLowerCase().includes('restricted') || msg.toLowerCase().includes('sign in')) {
@@ -340,6 +494,100 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
   const notify = (msg: string) => {
     setBannerSuccess(msg);
     setBannerError(null);
+  };
+
+  const handleDispatchOutboxNow = async () => {
+    setBusyKey('outbox-dispatch');
+    setBannerError(null);
+    try {
+      const res = await apiFetch<{ data: { polled: number; published: number; retried: number; dead_lettered: number } }>(
+        '/api/v1/admin/outbox/dispatch',
+        { method: 'POST' }
+      );
+      notify(`Outbox batch completed: polled ${res.data.polled}, published ${res.data.published}, retried ${res.data.retried}.`);
+      await loadAllAdminData();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Outbox dispatch failed.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRegisterOutboxWebhook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!webhookUrlDraft.trim()) return;
+    setBusyKey('outbox-webhook');
+    setBannerError(null);
+    try {
+      const res = await apiFetch<{ data: { id: string; target_url: string } }>('/api/v1/admin/outbox/webhooks', {
+        method: 'POST',
+        body: JSON.stringify({ target_url: webhookUrlDraft.trim(), event_filters: ['*'] }),
+      });
+      setWebhookUrlDraft('');
+      notify(`Signed outbox webhook registered (${res.data.id} -> ${res.data.target_url}).`);
+      await loadAllAdminData();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Webhook registration failed.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRunRetentionPurge = async () => {
+    setBusyKey('retention-purge');
+    setBannerError(null);
+    try {
+      const res = await apiFetch<{ data: { run_id: string; sessions_purged: number; challenges_purged: number; weather_cache_purged: number } }>(
+        '/api/v1/admin/privacy/retention-purge',
+        { method: 'POST' }
+      );
+      notify(
+        `NDPA/GDPR retention purge ${res.data.run_id}: ${res.data.sessions_purged} sessions, ${res.data.challenges_purged} challenges, ${res.data.weather_cache_purged} cache rows pruned.`
+      );
+      await loadAllAdminData();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Retention purge failed.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleExecuteErasure = async (requestId: string) => {
+    setBusyKey(`erase-${requestId}`);
+    setBannerError(null);
+    try {
+      await apiFetch(`/api/v1/admin/privacy/erasure-requests/${requestId}/execute`, { method: 'POST' });
+      notify(`Erasure request ${requestId} executed: user sessions revoked and PII anonymised.`);
+      await loadAllAdminData();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Erasure execution failed.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePurgeDemoData = async () => {
+    setBusyKey('demo-purge');
+    setBannerError(null);
+    try {
+      const res = await apiFetch<{ data: { ok: boolean; removed: Record<string, number> } }>(
+        '/api/v1/admin/demo-data/purge',
+        {
+          method: 'POST',
+          body: JSON.stringify({ confirm: demoPurgeConfirm.trim() }),
+        }
+      );
+      setDemoPurgeConfirm('');
+      notify(
+        `Demo seed data purged (${res.data.removed.tenants ?? 0} demo tenants, ${res.data.removed.installations ?? 0} demo sites removed; production plans & governance preserved).`
+      );
+      await loadAllAdminData();
+      await onRefreshContext();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Demo data purge failed.');
+    } finally {
+      setBusyKey(null);
+    }
   };
 
   const handleSwitchToPlatformAdmin = async () => {
@@ -593,12 +841,53 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
     );
   }
 
+  const handleSendchampDispatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusyKey('sendchamp-send');
+    setBannerError(null);
+    setBannerSuccess(null);
+    try {
+      const payload: Record<string, unknown> = {
+        action: msgAction,
+        recipient: msgRecipient.trim(),
+      };
+      if (msgAction === 'email') {
+        payload.subject = msgSubject.trim() || 'Solar Performance Intelligence Test';
+        payload.message = msgBody.trim();
+      } else if (msgAction === 'sms' || msgAction === 'whatsapp_text') {
+        payload.message = msgBody.trim();
+      } else if (msgAction === 'whatsapp_template') {
+        payload.template_code = msgTemplateCode.trim();
+      } else if (msgAction === 'otp_create') {
+        payload.otp_channel = msgOtpChannel;
+      }
+
+      const res = await apiFetch<{ data: { status: string; endpoint: string; providerReference: string | null } }>(
+        '/api/v1/admin/messaging/send',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      );
+      notify(
+        `Sendchamp ${res.data.endpoint} completed (${res.data.status}${res.data.providerReference ? ` · Ref: ${res.data.providerReference}` : ''}).`
+      );
+      await loadAllAdminData();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Sendchamp dispatch failed.');
+      await loadAllAdminData();
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   const subTabs: Array<{ id: AdminSubTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: 'overview', label: 'Platform Overview', icon: Activity },
     { id: 'tenants', label: 'Tenants & Provisioning', icon: Building2 },
     { id: 'users', label: 'Users & RBAC', icon: Users },
     { id: 'billing', label: 'Billing & Plans', icon: CreditCard },
     { id: 'safety', label: 'Safety, Knowledge & PWA', icon: ShieldAlert },
+    { id: 'messaging', label: 'Sendchamp Messaging', icon: MessageSquare },
   ];
 
   return (
@@ -1150,6 +1439,76 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
       {/* TAB 4: BILLING & PLANS */}
       {subTab === 'billing' && (
         <div className="space-y-6">
+          {/* Payment Service Providers: Paystack & OPay */}
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Payment Service Providers (Paystack &amp; OPay)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Server-side credentials only with separate test and live environments; HMAC-SHA512 webhook verification.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded text-xs font-mono font-medium bg-slate-100 text-slate-800 border border-slate-200">
+                PAYMENT_MODE: {(paymentProvidersAdmin?.mode || 'test').toUpperCase()}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="border border-slate-200 rounded-md p-4 bg-slate-50/60 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">Paystack</span>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono text-[11px] ${
+                      paymentProvidersAdmin?.providers.paystack.configured
+                        ? 'bg-emerald-50 text-emerald-800'
+                        : 'bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {paymentProvidersAdmin?.providers.paystack.configured ? 'Configured' : 'Awaiting Server Secret Key'}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-600">
+                  API: {paymentProvidersAdmin?.providers.paystack.api_base_url || 'https://api.paystack.co'}
+                </div>
+                <div className="font-mono text-[11px] text-slate-500 break-all">
+                  Webhook: {paymentProvidersAdmin?.providers.paystack.webhook_url || '/api/v1/webhooks/payments/paystack'}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Signature: {paymentProvidersAdmin?.providers.paystack.signature_scheme || 'HMAC-SHA512 (x-paystack-signature)'}
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-md p-4 bg-slate-50/60 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-900">OPay</span>
+                  <span
+                    className={`px-2 py-0.5 rounded font-mono text-[11px] ${
+                      paymentProvidersAdmin?.providers.opay.configured
+                        ? 'bg-emerald-50 text-emerald-800'
+                        : 'bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {paymentProvidersAdmin?.providers.opay.configured ? 'Configured' : 'Awaiting Merchant Credentials'}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-600">
+                  API: {paymentProvidersAdmin?.providers.opay.api_base_url || 'https://testapi.opaycheckout.com'}
+                </div>
+                <div className="font-mono text-[11px] text-slate-500 break-all">
+                  Webhook: {paymentProvidersAdmin?.providers.opay.webhook_url || '/api/v1/webhooks/payments/opay'}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Merchant ID:{' '}
+                  <span className="font-mono">
+                    {paymentProvidersAdmin?.providers.opay.merchant_id_masked || 'Not configured'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Cross-Tenant Subscriptions */}
           <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
@@ -1453,6 +1812,71 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
             </div>
           </div>
 
+          {/* VAPID Web Push & GO54 Custom Domain DNS / Edge TLS Infrastructure */}
+          {infraStatus && (
+            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  VAPID Web Push &amp; GO54 Custom Domain Infrastructure
+                </h2>
+                <span className="text-[11px] font-mono text-slate-500">
+                  Live DNS TXT · GO54 AutoSSL · Encrypted Push Worker
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div className="border border-slate-200 rounded-md p-3.5 bg-slate-50/60 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900">VAPID Web Push Delivery</span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[11px] ${
+                        infraStatus.web_push.configured && !infraStatus.web_push.ephemeral_dev_key
+                          ? 'bg-emerald-50 text-emerald-800'
+                          : 'bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      {infraStatus.web_push.configured
+                        ? infraStatus.web_push.ephemeral_dev_key
+                          ? 'Dev Ephemeral VAPID'
+                          : 'Production VAPID Active'
+                        : 'Not Configured'}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-600">
+                    Subject: {infraStatus.web_push.subject}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-600">
+                    Active Subscriptions: {infraStatus.web_push.active_subscriptions} · Queue: {infraStatus.web_push.pending_queue} · Delivered (24h): {infraStatus.web_push.delivered_24h}
+                  </div>
+                </div>
+
+                <div className="border border-slate-200 rounded-md p-3.5 bg-slate-50/60 space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-slate-900">{infraStatus.go54_domains.label}</span>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[11px] ${
+                        infraStatus.go54_domains.cpanel_dns_tls_configured
+                          ? 'bg-emerald-50 text-emerald-800'
+                          : 'bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      {infraStatus.go54_domains.cpanel_dns_tls_configured
+                        ? 'AutoSSL + DNS Zone Active'
+                        : infraStatus.go54_domains.reseller_api_configured
+                        ? 'Reseller API Ready'
+                        : 'Live DNS + TLS Probe'}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-600">
+                    Edge CNAME: {infraStatus.go54_domains.edge_cname_target}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-600">
+                    Nameservers: {infraStatus.go54_domains.nameservers.join(', ')}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Custom Domains & PWA Install Telemetry */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -1611,6 +2035,417 @@ export const SuperAdminView: React.FC<SuperAdminViewProps> = ({
                       </td>
                     </tr>
                   ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Governance (OD-01..OD-08), Outbox Consumer, NDPA/GDPR & Demo Data Separation */}
+          {governanceStatus && (
+            <div className="space-y-6">
+              <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Production Governance Registry (OD-01 – OD-08 Enforced)
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Live runtime policies replacing open decisions across payments/VAT, trial anti-abuse ({governanceStatus.trial_claims_count} claimed fingerprints), Sendchamp routing, NDPA/GDPR, MFA, GO54 TLS, and TWA/Capacitor links.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busyKey === 'outbox-dispatch'}
+                      onClick={() => void handleDispatchOutboxNow()}
+                      className="px-3 py-1.5 text-xs font-medium bg-slate-900 text-white rounded hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {busyKey === 'outbox-dispatch' ? 'Dispatching...' : 'Dispatch Outbox Now'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyKey === 'retention-purge'}
+                      onClick={() => void handleRunRetentionPurge()}
+                      className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 text-slate-800 rounded hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      {busyKey === 'retention-purge' ? 'Purging...' : 'Run Retention Purge'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
+                  {governanceStatus.policies.map((p) => (
+                    <div key={p.policy_key} className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-slate-900">{p.decision_id}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono text-[10px]">
+                          {p.status}
+                        </span>
+                      </div>
+                      <div className="mt-1 font-medium text-slate-800">{p.title}</div>
+                      <div className="mt-1 font-mono text-[10px] text-slate-500">Updated {formatDateShort(p.updated_at)}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Transactional Outbox Consumer */}
+                <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-slate-900">Transactional Outbox Consumer</h3>
+                    <span className="font-mono text-[11px] text-slate-600">
+                      Pending: {governanceStatus.outbox.counts.pending} · Published: {governanceStatus.outbox.counts.published} · Dead-Letter: {governanceStatus.outbox.counts.dead_letter}
+                    </span>
+                  </div>
+                  <p className="text-slate-600">
+                    Dispatches provisioning, billing, proration, and privacy events to HMAC-SHA256 signed HTTPS webhooks, Sendchamp email, and VAPID Web Push with 5-attempt retry.
+                  </p>
+                  <form onSubmit={handleRegisterOutboxWebhook} className="flex gap-2">
+                    <input
+                      type="url"
+                      value={webhookUrlDraft}
+                      onChange={(e) => setWebhookUrlDraft(e.target.value)}
+                      placeholder="https://events.yourdomain.com/solar-webhooks"
+                      required
+                      className="flex-1 border border-slate-200 rounded px-3 py-1.5 font-mono text-xs"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busyKey === 'outbox-webhook'}
+                      className="px-3 py-1.5 bg-slate-900 text-white rounded font-medium hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      Register HTTPS Webhook
+                    </button>
+                  </form>
+                  {governanceStatus.outbox.webhook_endpoints.length > 0 && (
+                    <div className="space-y-1">
+                      {governanceStatus.outbox.webhook_endpoints.map((ep) => (
+                        <div key={ep.id} className="font-mono text-[11px] bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 truncate">
+                          {ep.id} → {ep.target_url}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Demo Seed Data Isolation & Production Purge */}
+                <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-slate-900">Demo Seed Data Separation</h3>
+                    <span
+                      className={`px-2 py-0.5 rounded font-mono text-[11px] border ${
+                        governanceStatus.demo_data.demo_data_present
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      }`}
+                    >
+                      {governanceStatus.demo_data.demo_data_present ? 'DEMO FLEET PRESENT' : 'CLEAN PRODUCTION DB'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
+                    <div className="bg-slate-50 border border-slate-200 rounded p-2">
+                      <div className="text-slate-500">Demo Tenants</div>
+                      <div className="text-sm font-bold text-slate-900">{governanceStatus.demo_data.counts.demo_tenants}</div>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 rounded p-2">
+                      <div className="text-slate-500">Demo Sites</div>
+                      <div className="text-sm font-bold text-slate-900">{governanceStatus.demo_data.counts.demo_installations}</div>
+                    </div>
+                    <div className="bg-slate-50 border border-slate-200 rounded p-2">
+                      <div className="text-slate-500">Prod Plans</div>
+                      <div className="text-sm font-bold text-slate-900">{governanceStatus.demo_data.counts.production_plans}</div>
+                    </div>
+                  </div>
+                  <p className="text-slate-600">
+                    Gated by <code className="font-mono">SEED_DEMO_DATA</code> (off by default in production). Type <code className="font-mono">PURGE_DEMO_DATA</code> below to remove demo tenants and synthetic telemetry while keeping plans and live customer organisations.
+                  </p>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={demoPurgeConfirm}
+                      onChange={(e) => setDemoPurgeConfirm(e.target.value)}
+                      placeholder="Type PURGE_DEMO_DATA"
+                      className="flex-1 border border-slate-200 rounded px-3 py-1.5 font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyKey === 'demo-purge' || demoPurgeConfirm.trim() !== 'PURGE_DEMO_DATA'}
+                      onClick={() => void handlePurgeDemoData()}
+                      className="px-3 py-1.5 bg-red-700 text-white rounded font-medium hover:bg-red-800 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      Purge Demo Seed Data
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* NDPA / GDPR Erasure Queue */}
+              {governanceStatus.privacy_requests.length > 0 && (
+                <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200">
+                    <h3 className="text-sm font-semibold text-slate-900">NDPA 2023 / GDPR Privacy Requests</h3>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                        <tr>
+                          <th className="py-2 px-4 font-medium">Request ID</th>
+                          <th className="py-2 px-3 font-medium">User</th>
+                          <th className="py-2 px-3 font-medium">Type</th>
+                          <th className="py-2 px-3 font-medium">Status</th>
+                          <th className="py-2 px-3 font-medium">SLA Due</th>
+                          <th className="py-2 px-4 font-medium text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {governanceStatus.privacy_requests.map((pr) => (
+                          <tr key={pr.id} className="h-9">
+                            <td className="py-1.5 px-4 font-mono text-slate-700">{pr.id}</td>
+                            <td className="py-1.5 px-3 font-mono text-slate-700">{pr.user_id}</td>
+                            <td className="py-1.5 px-3 font-mono">{pr.request_type}</td>
+                            <td className="py-1.5 px-3 font-mono">{pr.status}</td>
+                            <td className="py-1.5 px-3 font-mono text-slate-500">{formatDateShort(pr.sla_due_at)}</td>
+                            <td className="py-1.5 px-4 text-right">
+                              {pr.request_type === 'ERASURE' && pr.status === 'PENDING' ? (
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `erase-${pr.id}`}
+                                  onClick={() => void handleExecuteErasure(pr.id)}
+                                  className="px-2.5 py-1 bg-red-700 text-white rounded text-[11px] font-medium hover:bg-red-800 disabled:opacity-50"
+                                >
+                                  Execute Anonymisation
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 6: SENDCHAMP MULTI-CHANNEL MESSAGING & OTP */}
+      {subTab === 'messaging' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Sendchamp Multi-Channel Gateway (SMS, Email, WhatsApp &amp; OTP)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                  Base URL: {messagingOverview?.provider.base_url || 'https://api.sendchamp.com/api/v1'}
+                </p>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded text-xs font-medium border ${
+                  messagingOverview?.provider.configured
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                }`}
+              >
+                {messagingOverview?.provider.configured
+                  ? 'SENDCHAMP_PUBLIC_KEY Active'
+                  : 'Sandbox Mode (Set SENDCHAMP_PUBLIC_KEY in Server Secrets)'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
+              <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                <div className="font-semibold text-slate-900">SMS</div>
+                <div className="font-mono text-[11px] text-slate-600 mt-1">POST /sms/send</div>
+                <div className="text-slate-600 mt-1">
+                  Sender: <span className="font-mono">{messagingOverview?.provider.channels.sms.sender_name || 'Sendchamp'}</span> ·
+                  Route: <span className="font-mono">{messagingOverview?.provider.channels.sms.route || 'dnd'}</span>
+                </div>
+              </div>
+              <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                <div className="font-semibold text-slate-900">Email</div>
+                <div className="font-mono text-[11px] text-slate-600 mt-1">POST /email/send</div>
+                <div className="text-slate-600 mt-1 truncate">
+                  From: <span className="font-mono">{messagingOverview?.provider.channels.email.from_address || 'noreply@solarperformance.io'}</span>
+                </div>
+              </div>
+              <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                <div className="font-semibold text-slate-900">WhatsApp Text &amp; Template</div>
+                <div className="font-mono text-[11px] text-slate-600 mt-1">POST /whatsapp/message/send</div>
+                <div className="text-slate-600 mt-1">
+                  Sender:{' '}
+                  <span className="font-mono">
+                    {messagingOverview?.provider.channels.whatsapp.sender_masked || 'Not configured'}
+                  </span>
+                </div>
+              </div>
+              <div className="border border-slate-200 rounded-md p-3 bg-slate-50/70">
+                <div className="font-semibold text-slate-900">OTP Verification</div>
+                <div className="font-mono text-[11px] text-slate-600 mt-1">POST /verification/create</div>
+                <div className="text-slate-600 mt-1">
+                  Confirm: <span className="font-mono">POST /verification/confirm</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg p-5">
+            <h3 className="text-sm font-semibold text-slate-900 mb-3 flex items-center gap-2">
+              <Send className="w-4 h-4 text-slate-600" />
+              Dispatch Operational / Verification Message
+            </h3>
+            <form onSubmit={handleSendchampDispatch} className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Channel / Endpoint</label>
+                <select
+                  value={msgAction}
+                  onChange={(e) =>
+                    setMsgAction(e.target.value as 'sms' | 'email' | 'whatsapp_text' | 'whatsapp_template' | 'otp_create')
+                  }
+                  className="w-full border border-slate-200 rounded px-2.5 py-2 bg-white"
+                >
+                  <option value="sms">SMS (POST /sms/send)</option>
+                  <option value="email">Email (POST /email/send)</option>
+                  <option value="whatsapp_text">WhatsApp Text (POST /whatsapp/message/send)</option>
+                  <option value="whatsapp_template">WhatsApp Template (POST /whatsapp/message/send)</option>
+                  <option value="otp_create">OTP Verification (POST /verification/create)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">
+                  {msgAction === 'email' || (msgAction === 'otp_create' && msgOtpChannel === 'email')
+                    ? 'Recipient Email'
+                    : 'Recipient Phone (International / NG)'}
+                </label>
+                <input
+                  type="text"
+                  value={msgRecipient}
+                  onChange={(e) => setMsgRecipient(e.target.value)}
+                  placeholder={msgAction === 'email' ? 'customer@example.com' : '+2348035510192'}
+                  required
+                  className="w-full border border-slate-200 rounded px-3 py-2 font-mono"
+                />
+              </div>
+              {msgAction === 'otp_create' && (
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">OTP Transport Channel</label>
+                  <select
+                    value={msgOtpChannel}
+                    onChange={(e) => setMsgOtpChannel(e.target.value as 'sms' | 'whatsapp' | 'email')}
+                    className="w-full border border-slate-200 rounded px-2.5 py-2 bg-white"
+                  >
+                    <option value="sms">SMS</option>
+                    <option value="whatsapp">WhatsApp</option>
+                    <option value="email">Email</option>
+                  </select>
+                </div>
+              )}
+              {msgAction === 'email' && (
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Email Subject</label>
+                  <input
+                    type="text"
+                    value={msgSubject}
+                    onChange={(e) => setMsgSubject(e.target.value)}
+                    placeholder="Solar System Diagnostics Update"
+                    required
+                    className="w-full border border-slate-200 rounded px-3 py-2"
+                  />
+                </div>
+              )}
+              {msgAction === 'whatsapp_template' && (
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Sendchamp Template Code</label>
+                  <input
+                    type="text"
+                    value={msgTemplateCode}
+                    onChange={(e) => setMsgTemplateCode(e.target.value)}
+                    placeholder="e.g. solar_case_update_v1"
+                    required
+                    className="w-full border border-slate-200 rounded px-3 py-2 font-mono"
+                  />
+                </div>
+              )}
+              {(msgAction === 'sms' || msgAction === 'email' || msgAction === 'whatsapp_text') && (
+                <div className="md:col-span-3">
+                  <label className="block font-medium text-slate-700 mb-1">Message Body</label>
+                  <textarea
+                    value={msgBody}
+                    onChange={(e) => setMsgBody(e.target.value)}
+                    rows={2}
+                    required
+                    placeholder="Enter message text..."
+                    className="w-full border border-slate-200 rounded px-3 py-2"
+                  />
+                </div>
+              )}
+              <div className="md:col-span-3 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={busyKey === 'sendchamp-send'}
+                  className="px-4 py-2 bg-slate-900 text-white rounded font-medium hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {busyKey === 'sendchamp-send' ? 'Dispatching...' : 'Send via Sendchamp'}
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200">
+              <h3 className="text-sm font-semibold text-slate-900">
+                Sendchamp Delivery Audit Log ({messagingOverview?.deliveries.length || 0})
+              </h3>
+            </div>
+            <div className="overflow-x-auto max-h-96">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="py-2 px-4 font-medium">Timestamp</th>
+                    <th className="py-2 px-3 font-medium">Channel</th>
+                    <th className="py-2 px-3 font-medium">Endpoint</th>
+                    <th className="py-2 px-3 font-medium">Recipient</th>
+                    <th className="py-2 px-3 font-medium">Status</th>
+                    <th className="py-2 px-4 font-medium">Reference / Note</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {(messagingOverview?.deliveries || []).map((row) => (
+                    <tr key={row.id} className="h-8">
+                      <td className="py-1.5 px-4 font-mono text-slate-500 whitespace-nowrap">{row.created_at}</td>
+                      <td className="py-1.5 px-3 font-mono text-slate-900 whitespace-nowrap">{row.channel}</td>
+                      <td className="py-1.5 px-3 font-mono text-slate-600 whitespace-nowrap">{row.endpoint}</td>
+                      <td className="py-1.5 px-3 font-mono text-slate-700 whitespace-nowrap">{row.recipient}</td>
+                      <td className="py-1.5 px-3 whitespace-nowrap">
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-mono text-[11px] ${
+                            row.status === 'SENT' || row.status === 'DELIVERED'
+                              ? 'bg-emerald-50 text-emerald-800'
+                              : row.status === 'SIMULATED_UNCONFIGURED'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-rose-50 text-rose-800'
+                          }`}
+                        >
+                          {row.status}
+                        </span>
+                      </td>
+                      <td className="py-1.5 px-4 font-mono text-slate-500 truncate max-w-xs">
+                        {row.provider_reference || row.error_message || '—'}
+                      </td>
+                    </tr>
+                  ))}
+                  {(!messagingOverview || messagingOverview.deliveries.length === 0) && (
+                    <tr>
+                      <td colSpan={6} className="py-6 text-center text-slate-500">
+                        No Sendchamp deliveries recorded yet.
+                      </td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             </div>

@@ -1,7 +1,35 @@
 import crypto from 'node:crypto';
 import type express from 'express';
+import { allowPersonaHeaderFallback, getAppBaseUrl, isAdminMfaRequired } from './config.ts';
 import { db, recordAuditEvent } from './db.ts';
-import { logIdentityAudit, resolveCookieSession, sha256Hex } from './identity.ts';
+import { getGo54StatusSummary } from './go54Domains.ts';
+import {
+  executePrivacyErasureRequest,
+  listGovernancePolicies,
+  runDataRetentionPurge,
+  updateGovernancePolicy,
+} from './governance.ts';
+import { hasEnabledMfa, logIdentityAudit, resolveCookieSession, sha256Hex } from './identity.ts';
+import { runSubscriptionLifecycleSweep } from './lifecycleWorker.ts';
+import { consumeOutboxBatch, getOutboxStats, registerWebhookEndpoint } from './outboxConsumer.ts';
+import { getCloudPollerStatus, pollDueIntegrations } from './inverterCloudPoller.ts';
+import { getMqttBrokerStatus, reconnectMqttBroker } from './mqttBrokerClient.ts';
+import { getPaymentProvidersStatus } from './payments.ts';
+import { getDemoDataStatus, purgeDemoSeedData } from './seed.ts';
+import { getWebPushHealthStats } from './webPush.ts';
+import {
+  buildTransactionalEmailHtml,
+  confirmOtpVerification,
+  createOtpVerification,
+  getSendchampStatusSummary,
+  listMessagingDeliveries,
+  sendEmail,
+  sendSms,
+  sendWhatsAppTemplate,
+  sendWhatsAppText,
+  type SendchampOtpChannel,
+  type SendchampSmsRoute,
+} from './sendchamp.ts';
 import type { UserRole } from './types.ts';
 
 interface AdminActor {
@@ -10,6 +38,7 @@ interface AdminActor {
   tenantId: string;
   role: UserRole;
   authMode: 'session' | 'header_context';
+  mfaVerified: boolean;
 }
 
 function requirePlatformAdmin(req: express.Request, res: express.Response): AdminActor | null {
@@ -48,16 +77,42 @@ function requirePlatformAdmin(req: express.Request, res: express.Response): Admi
       return null;
     }
 
+    // Mandatory Admin MFA enforcement (OD-06 / ID-008): enforced in production, via ENFORCE_ADMIN_MFA=true,
+    // or whenever the admin account has TOTP MFA enabled.
+    const mustVerifyMfa = isAdminMfaRequired() || hasEnabledMfa(cookieSess.user.id);
+    if (mustVerifyMfa && !cookieSess.mfaVerified) {
+      res.status(403).json({
+        error: {
+          code: 'MFA_VERIFICATION_REQUIRED',
+          message:
+            'Super Admin routes require a TOTP MFA-verified session. Complete /api/v1/auth/mfa/enroll and /api/v1/auth/mfa/verify.',
+        },
+      });
+      return null;
+    }
+
     return {
       userId: cookieSess.user.id,
       name: cookieSess.user.display_name,
       tenantId: adminMembership.organisation_id,
       role: 'platform_admin',
       authMode: 'session',
+      mfaVerified: cookieSess.mfaVerified,
     };
   }
 
-  // Workspace RBAC header context (only when no authenticated user session overrides it)
+  // Strictly block header-based persona fallback in production or when explicitly disabled
+  if (!allowPersonaHeaderFallback()) {
+    res.status(401).json({
+      error: {
+        code: 'AUTHENTICATION_REQUIRED',
+        message: 'Authenticated platform_admin session cookie or Bearer token is required.',
+      },
+    });
+    return null;
+  }
+
+  // Non-production Workspace RBAC header context (only when no authenticated user session overrides it)
   const requestedUserId = String(req.header('x-user-id') || '');
   if (!requestedUserId) {
     res.status(403).json({
@@ -89,6 +144,7 @@ function requirePlatformAdmin(req: express.Request, res: express.Response): Admi
     tenantId: userRow.tenant_id,
     role: 'platform_admin',
     authMode: 'header_context',
+    mfaVerified: false,
   };
 }
 
@@ -928,5 +984,419 @@ export function registerAdminRoutes(app: express.Express): void {
     });
 
     res.status(201).json({ data: { id, scope_type, scope_id, feature_key: feature_key.trim(), enabled: Boolean(enabledInt) } });
+  });
+
+  // 10. Automated Subscription Lifecycle & Outbox Sweep Control
+  app.get('/api/v1/admin/lifecycle/runs', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    const runs = db
+      .prepare('SELECT * FROM subscription_lifecycle_runs ORDER BY started_at DESC LIMIT 30')
+      .all();
+    res.json({ data: { runs } });
+  });
+
+  app.post('/api/v1/admin/lifecycle/run', async (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    const summary = runSubscriptionLifecycleSweep('admin_manual');
+    const outbox = await consumeOutboxBatch();
+    res.json({ data: { ...summary, outbox_dispatched: outbox.published, outbox } });
+  });
+
+  // 11. Sendchamp Multi-Channel Messaging Operations (SMS, Email, WhatsApp, OTP Verification)
+  app.get('/api/v1/admin/messaging/overview', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+
+    const stats = db
+      .prepare(
+        `SELECT channel, status, COUNT(*) as count
+         FROM messaging_deliveries
+         GROUP BY channel, status
+         ORDER BY channel ASC`
+      )
+      .all() as Array<{ channel: string; status: string; count: number }>;
+
+    const deliveries = listMessagingDeliveries({ limit: 50 });
+
+    res.json({
+      data: {
+        provider: getSendchampStatusSummary(),
+        stats,
+        deliveries,
+      },
+    });
+  });
+
+  app.post('/api/v1/admin/messaging/send', async (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+
+    const body = req.body as {
+      action: 'sms' | 'email' | 'whatsapp_text' | 'whatsapp_template' | 'otp_create' | 'otp_confirm';
+      to?: string | string[];
+      recipient?: string;
+      recipient_name?: string;
+      subject?: string;
+      message?: string;
+      route?: SendchampSmsRoute;
+      sender_name?: string;
+      template_code?: string;
+      custom_data?: Record<string, unknown>;
+      otp_channel?: SendchampOtpChannel;
+      token_length?: number;
+      expiration_minutes?: number;
+      verification_code?: string;
+      verification_reference?: string;
+    };
+
+    const ctx = {
+      tenantId: admin.tenantId,
+      actorUserId: admin.userId,
+      relatedResourceType: 'admin_messaging',
+      relatedResourceId: body.action || 'unknown',
+    };
+
+    try {
+      let result;
+      if (body.action === 'sms') {
+        result = await sendSms(
+          { to: body.to || body.recipient || '', message: body.message || '', senderName: body.sender_name, route: body.route },
+          ctx
+        );
+      } else if (body.action === 'email') {
+        const emailAddr = typeof body.to === 'string' ? body.to : body.recipient || '';
+        result = await sendEmail(
+          {
+            to: { email: emailAddr, name: body.recipient_name || emailAddr },
+            subject: body.subject || 'Solar Performance Intelligence Notification',
+            body: buildTransactionalEmailHtml({
+              heading: body.subject || 'Solar Performance Intelligence Notification',
+              greeting: body.recipient_name ? `Hello ${body.recipient_name},` : undefined,
+              bodyParagraphs: (body.message || '').split(/\n+/).filter(Boolean),
+            }),
+            bodyType: 'text/html',
+          },
+          ctx
+        );
+      } else if (body.action === 'whatsapp_text') {
+        result = await sendWhatsAppText(
+          { recipient: body.recipient || (typeof body.to === 'string' ? body.to : ''), message: body.message || '' },
+          ctx
+        );
+      } else if (body.action === 'whatsapp_template') {
+        result = await sendWhatsAppTemplate(
+          {
+            recipient: body.recipient || (typeof body.to === 'string' ? body.to : ''),
+            templateCode: body.template_code || '',
+            customData: body.custom_data,
+          },
+          ctx
+        );
+      } else if (body.action === 'otp_create') {
+        const otpChannel: SendchampOtpChannel = body.otp_channel || 'sms';
+        const target = body.recipient || (typeof body.to === 'string' ? body.to : '');
+        result = await createOtpVerification(
+          {
+            channel: otpChannel,
+            customerMobileNumber: otpChannel === 'email' ? undefined : target,
+            customerEmailAddress: otpChannel === 'email' ? target : undefined,
+            tokenType: 'numeric',
+            tokenLength: body.token_length ?? 6,
+            expirationMinutes: body.expiration_minutes ?? 10,
+          },
+          ctx
+        );
+      } else if (body.action === 'otp_confirm') {
+        result = await confirmOtpVerification(
+          {
+            verificationCode: body.verification_code || '',
+            verificationReference: body.verification_reference || '',
+          },
+          ctx
+        );
+      } else {
+        res.status(400).json({
+          error: {
+            code: 'INVALID_ACTION',
+            message: 'action must be sms, email, whatsapp_text, whatsapp_template, otp_create, or otp_confirm.',
+          },
+        });
+        return;
+      }
+
+      recordAuditEvent({
+        tenant_id: admin.tenantId,
+        actor_user_id: admin.userId,
+        actor_role: 'platform_admin',
+        action: 'SUPERADMIN_SENDCHAMP_DISPATCH',
+        resource_type: 'messaging_delivery',
+        resource_id: result.deliveryId,
+        details: {
+          channel: body.action,
+          endpoint: result.endpoint,
+          status: result.status,
+          provider_reference: result.providerReference,
+        },
+      });
+
+      res.status(result.ok ? 200 : result.status === 'SIMULATED_UNCONFIGURED' ? 503 : 502).json({ data: result });
+    } catch (err) {
+      res.status(400).json({
+        error: {
+          code: 'INVALID_SENDCHAMP_REQUEST',
+          message: err instanceof Error ? err.message : 'Invalid Sendchamp dispatch payload.',
+        },
+      });
+    }
+  });
+
+  // 12. Payment Service Providers Status & Stats (Paystack & OPay)
+  app.get('/api/v1/admin/payments/providers', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+
+    const txStats = db
+      .prepare(
+        `SELECT provider, status, COUNT(*) as count, COALESCE(SUM(amount_minor), 0) as total_minor
+         FROM payment_transactions
+         GROUP BY provider, status
+         ORDER BY provider ASC`
+      )
+      .all();
+
+    res.json({
+      data: {
+        ...getPaymentProvidersStatus(getAppBaseUrl(req)),
+        transaction_stats: txStats,
+      },
+    });
+  });
+
+  // 13. VAPID Web Push & GO54 Custom Domain DNS / Edge TLS Infrastructure Status
+  app.get('/api/v1/admin/infrastructure/status', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+
+    const domainCounts = db
+      .prepare(
+        `SELECT td.verification_status, COALESCE(dtc.tls_status, 'NOT_PROVISIONED') as tls_status, COUNT(*) as count
+         FROM tenant_domains td
+         LEFT JOIN domain_tls_certificates dtc ON dtc.domain_id = td.id
+         GROUP BY td.verification_status, COALESCE(dtc.tls_status, 'NOT_PROVISIONED')`
+      )
+      .all();
+
+    res.json({
+      data: {
+        web_push: getWebPushHealthStats(),
+        go54_domains: {
+          ...getGo54StatusSummary(),
+          domain_stats: domainCounts,
+        },
+        mqtt_broker: getMqttBrokerStatus(),
+        inverter_cloud_poller: getCloudPollerStatus(),
+      },
+    });
+  });
+
+  app.post('/api/v1/admin/telemetry/poll-due', async (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    const summary = await pollDueIntegrations();
+    recordAuditEvent({
+      tenant_id: admin.tenantId,
+      actor_user_id: admin.userId,
+      actor_role: 'platform_admin',
+      action: 'SUPERADMIN_INVERTER_CLOUD_POLL_TRIGGERED',
+      resource_type: 'telemetry_poller',
+      resource_id: 'due_batch',
+      details: {
+        scanned: summary.scanned,
+        due: summary.due,
+        ingested: summary.ingested,
+        unconfigured: summary.unconfigured,
+        failed: summary.failed,
+      },
+    });
+    res.json({ data: summary });
+  });
+
+  app.post('/api/v1/admin/mqtt/reconnect', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    const result = reconnectMqttBroker();
+    recordAuditEvent({
+      tenant_id: admin.tenantId,
+      actor_user_id: admin.userId,
+      actor_role: 'platform_admin',
+      action: 'SUPERADMIN_MQTT_BROKER_RECONNECT',
+      resource_type: 'mqtt_broker',
+      resource_id: 'client',
+      details: { started: result.started, state: result.status.connection_state },
+    });
+    res.json({ data: result });
+  });
+
+  // 14. Transactional Outbox Consumer & Signed Webhook Fanout Control
+  app.get('/api/v1/admin/outbox', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    res.json({ data: getOutboxStats() });
+  });
+
+  app.post('/api/v1/admin/outbox/dispatch', async (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    const summary = await consumeOutboxBatch();
+    recordAuditEvent({
+      tenant_id: admin.tenantId,
+      actor_user_id: admin.userId,
+      actor_role: 'platform_admin',
+      action: 'SUPERADMIN_OUTBOX_BATCH_DISPATCHED',
+      resource_type: 'outbox',
+      resource_id: 'batch',
+      details: summary as unknown as Record<string, unknown>,
+    });
+    res.json({ data: summary });
+  });
+
+  app.post('/api/v1/admin/outbox/webhooks', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+
+    const { scope_type, scope_id, target_url, signing_secret, event_filters } = req.body as {
+      scope_type?: 'PLATFORM' | 'ORGANISATION';
+      scope_id?: string;
+      target_url?: string;
+      signing_secret?: string;
+      event_filters?: string[];
+    };
+
+    try {
+      const created = registerWebhookEndpoint({
+        scopeType: scope_type === 'ORGANISATION' ? 'ORGANISATION' : 'PLATFORM',
+        scopeId: scope_type === 'ORGANISATION' ? scope_id || admin.tenantId : 'platform',
+        targetUrl: target_url || '',
+        signingSecret: signing_secret,
+        eventFilters: event_filters,
+        createdBy: admin.userId,
+      });
+
+      recordAuditEvent({
+        tenant_id: admin.tenantId,
+        actor_user_id: admin.userId,
+        actor_role: 'platform_admin',
+        action: 'SUPERADMIN_OUTBOX_WEBHOOK_REGISTERED',
+        resource_type: 'webhook_endpoint',
+        resource_id: created.id,
+        details: { target_url: created.target_url, event_filters: created.event_filters },
+      });
+
+      res.status(201).json({ data: created });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid webhook endpoint configuration.';
+      res.status(400).json({ error: { code: msg.split(':')[0] || 'INVALID_WEBHOOK_URL', message: msg } });
+    }
+  });
+
+  // 15. OD-01..OD-08 Governance Policies, NDPA/GDPR Privacy Execution & Retention Purge
+  app.get('/api/v1/admin/governance/status', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    res.json({
+      data: {
+        ...listGovernancePolicies(getAppBaseUrl(req)),
+        outbox: getOutboxStats(),
+        demo_data: getDemoDataStatus(),
+      },
+    });
+  });
+
+  app.patch('/api/v1/admin/governance/policies/:key', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+
+    const patch = (req.body as { config?: Record<string, unknown> }).config;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      res.status(400).json({ error: { code: 'INVALID_POLICY_PATCH', message: 'Provide a config object patch.' } });
+      return;
+    }
+
+    try {
+      const updated = updateGovernancePolicy({
+        policyKey: req.params.key,
+        configPatch: patch,
+        actorUserId: admin.userId,
+        tenantId: admin.tenantId,
+      });
+      res.json({ data: updated });
+    } catch (err) {
+      res.status(404).json({
+        error: { code: 'POLICY_NOT_FOUND', message: err instanceof Error ? err.message : 'Governance policy not found.' },
+      });
+    }
+  });
+
+  app.post('/api/v1/admin/privacy/erasure-requests/:id/execute', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    try {
+      const result = executePrivacyErasureRequest({
+        requestId: req.params.id,
+        actorUserId: admin.userId,
+      });
+      recordAuditEvent({
+        tenant_id: admin.tenantId,
+        actor_user_id: admin.userId,
+        actor_role: 'platform_admin',
+        action: 'NDPA_GDPR_ERASURE_EXECUTED',
+        resource_type: 'privacy_request',
+        resource_id: req.params.id,
+        details: result as unknown as Record<string, unknown>,
+      });
+      res.json({ data: result });
+    } catch (err) {
+      res.status(404).json({
+        error: { code: 'PRIVACY_REQUEST_NOT_FOUND', message: err instanceof Error ? err.message : 'Erasure request not found.' },
+      });
+    }
+  });
+
+  app.post('/api/v1/admin/privacy/retention-purge', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+    const result = runDataRetentionPurge('admin_manual');
+    recordAuditEvent({
+      tenant_id: admin.tenantId,
+      actor_user_id: admin.userId,
+      actor_role: 'platform_admin',
+      action: 'NDPA_GDPR_RETENTION_PURGE_RUN',
+      resource_type: 'retention_purge',
+      resource_id: result.run_id,
+      details: result as unknown as Record<string, unknown>,
+    });
+    res.json({ data: result });
+  });
+
+  // 16. Demo Seed Data Separation & Explicit Production Purge
+  app.post('/api/v1/admin/demo-data/purge', (req, res) => {
+    const admin = requirePlatformAdmin(req, res);
+    if (!admin) return;
+
+    const confirm = String((req.body as { confirm?: string }).confirm || '');
+    if (confirm !== 'PURGE_DEMO_DATA') {
+      res.status(400).json({
+        error: {
+          code: 'CONFIRMATION_REQUIRED',
+          message: 'Pass { "confirm": "PURGE_DEMO_DATA" } to confirm removal of seeded demonstration tenants and fleets.',
+        },
+      });
+      return;
+    }
+
+    const result = purgeDemoSeedData(admin.userId);
+    res.json({ data: result });
   });
 }

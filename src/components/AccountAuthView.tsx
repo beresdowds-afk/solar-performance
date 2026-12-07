@@ -19,10 +19,13 @@ import type { Installation, PlatformUserProfile, UserRole } from '../types';
 
 interface AuthProvidersInfo {
   google_oidc_configured: boolean;
+  google_oidc_redirect_uri?: string;
   email_password_enabled: boolean;
   phone_otp_enabled: boolean;
+  sendchamp_configured?: boolean;
   sandbox_verification_inbox_enabled: boolean;
   webhook_signing_fingerprint: string;
+  rate_limit_backend?: string;
 }
 
 interface OrganisationRow {
@@ -114,6 +117,7 @@ export const AccountAuthView: React.FC<Props> = ({
 
   // Phone OTP Sign-In state
   const [otpPhone, setOtpPhone] = useState('');
+  const [otpChannel, setOtpChannel] = useState<'sms' | 'whatsapp'>('sms');
   const [otpRequested, setOtpRequested] = useState(false);
   const [otpCode, setOtpCode] = useState('');
 
@@ -155,11 +159,44 @@ export const AccountAuthView: React.FC<Props> = ({
   const [grantInstId, setGrantInstId] = useState(installations[0]?.id || 'inst-lekki-res');
   const [grants, setGrants] = useState<GrantRow[]>([]);
 
+  // NDPA 2023 / GDPR Privacy & Data Portability (OD-05)
+  const [erasureReason, setErasureReason] = useState('');
+  const [privacyRequests, setPrivacyRequests] = useState<
+    Array<{ id: string; request_type: string; status: string; sla_due_at: string; requested_at: string }>
+  >([]);
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+
   useEffect(() => {
     apiFetch<AuthProvidersInfo>('/api/v1/auth/providers')
       .then(setProviders)
       .catch(() => {});
   }, []);
+
+  // Listen for iframe-safe popup callback messages from Google OIDC
+  useEffect(() => {
+    const onOidcMessage = (event: MessageEvent) => {
+      const origin = event.origin || '';
+      if (
+        origin !== window.location.origin &&
+        !origin.endsWith('.run.app') &&
+        !origin.includes('localhost') &&
+        !origin.includes('127.0.0.1')
+      ) {
+        return;
+      }
+      if (event.data?.type === 'OIDC_AUTH_SUCCESS') {
+        if (typeof event.data.csrf_token === 'string' && event.data.csrf_token) {
+          setCsrfToken(event.data.csrf_token);
+        }
+        setNotice('Signed in with Google OIDC.');
+        void onAuthChanged();
+      } else if (event.data?.type === 'OIDC_AUTH_ERROR') {
+        setError(String(event.data.message || 'Google OIDC sign-in failed.'));
+      }
+    };
+    window.addEventListener('message', onOidcMessage);
+    return () => window.removeEventListener('message', onOidcMessage);
+  }, [onAuthChanged]);
 
   const loadAuthenticatedOrgState = async () => {
     if (!authenticatedProfile) {
@@ -176,6 +213,14 @@ export const AccountAuthView: React.FC<Props> = ({
       }
     } catch {
       // Optional if customer only
+    }
+    try {
+      const pRes = await apiFetch<{
+        data: { requests: Array<{ id: string; request_type: string; status: string; sla_due_at: string; requested_at: string }> };
+      }>('/api/v1/privacy/erasure-requests');
+      setPrivacyRequests(pRes.data.requests || []);
+    } catch {
+      // Optional
     }
   };
 
@@ -320,7 +365,7 @@ export const AccountAuthView: React.FC<Props> = ({
     try {
       const res = await apiFetch<{ data: { message: string; destination: string } }>('/api/v1/auth/phone/otp/request', {
         method: 'POST',
-        body: JSON.stringify({ phone: otpPhone }),
+        body: JSON.stringify({ phone: otpPhone, delivery_channel: otpChannel }),
       });
       setOtpRequested(true);
       setOtpPhone(res.data.destination);
@@ -357,7 +402,15 @@ export const AccountAuthView: React.FC<Props> = ({
     setNotice(null);
     try {
       const res = await apiFetch<{ data: { authorization_url: string } }>('/api/v1/auth/oidc/google/start');
-      window.location.assign(res.data.authorization_url);
+      // Open Google's authorization URL directly in a popup so AI Studio iframe restrictions never block OAuth
+      const popup = window.open(
+        res.data.authorization_url,
+        'google_oidc_popup',
+        'width=560,height=680,noopener=no,noreferrer=no'
+      );
+      if (!popup) {
+        setError('Popup blocked by browser. Please allow popups for this site and click Continue with Google again.');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Google SSO could not start.');
     }
@@ -594,6 +647,55 @@ export const AccountAuthView: React.FC<Props> = ({
       await onAuthChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update grant.');
+    }
+  };
+
+  const handleDownloadDsarExport = async () => {
+    setError(null);
+    setPrivacyBusy(true);
+    try {
+      const res = await apiFetch<{ data: Record<string, unknown> }>('/api/v1/privacy/export');
+      const blob = new Blob([JSON.stringify(res.data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `solar-intelligence-dsar-${String(res.data.export_id || 'export')}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice('Personal data export (NDPA 2023 / GDPR DSAR) downloaded as JSON.');
+      await loadAuthenticatedOrgState();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to export personal data.');
+    } finally {
+      setPrivacyBusy(false);
+    }
+  };
+
+  const handleRequestErasure = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setPrivacyBusy(true);
+    try {
+      const res = await apiFetch<{ data: { id: string; sla_due_at: string; alreadyPending: boolean } }>(
+        '/api/v1/privacy/erasure-requests',
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: erasureReason.trim() || undefined }),
+        }
+      );
+      setErasureReason('');
+      setNotice(
+        res.data.alreadyPending
+          ? `Account erasure request ${res.data.id} is already pending (30-day SLA due ${res.data.sla_due_at.slice(0, 10)}).`
+          : `Account erasure request ${res.data.id} submitted (30-day NDPA/GDPR SLA due ${res.data.sla_due_at.slice(0, 10)}).`
+      );
+      await loadAuthenticatedOrgState();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to submit erasure request.');
+    } finally {
+      setPrivacyBusy(false);
     }
   };
 
@@ -862,6 +964,17 @@ export const AccountAuthView: React.FC<Props> = ({
                       required
                       className="w-full border border-slate-200 rounded px-3 py-2 text-xs font-mono"
                     />
+                  </div>
+                  <div className="w-36">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">OTP Channel</label>
+                    <select
+                      value={otpChannel}
+                      onChange={(e) => setOtpChannel(e.target.value as 'sms' | 'whatsapp')}
+                      className="w-full border border-slate-200 rounded px-2.5 py-2 text-xs bg-white"
+                    >
+                      <option value="sms">Sendchamp SMS</option>
+                      <option value="whatsapp">WhatsApp OTP</option>
+                    </select>
                   </div>
                   <button
                     type="submit"
@@ -1440,6 +1553,63 @@ export const AccountAuthView: React.FC<Props> = ({
                 )}
               </div>
             </div>
+          </div>
+
+          {/* NDPA 2023 / GDPR Privacy & Data Portability (OD-05) */}
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  NDPA 2023 &amp; GDPR Privacy, Data Portability &amp; Erasure
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Download a complete machine-readable copy of your account records or submit a 30-day SLA account anonymisation request. Immutable electrical safety and billing ledgers are retained as required by law.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={privacyBusy}
+                onClick={() => void handleDownloadDsarExport()}
+                className="px-3.5 py-1.5 text-xs font-medium bg-slate-900 text-white rounded hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                Download My Data (JSON DSAR)
+              </button>
+            </div>
+
+            <form onSubmit={handleRequestErasure} className="flex flex-wrap gap-2 items-center">
+              <input
+                type="text"
+                value={erasureReason}
+                onChange={(e) => setErasureReason(e.target.value)}
+                placeholder="Optional reason for account erasure / PII anonymisation..."
+                className="flex-1 min-w-[220px] border border-slate-200 rounded px-3 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={privacyBusy}
+                className="px-3.5 py-1.5 text-xs font-medium bg-white border border-red-300 text-red-700 rounded hover:bg-red-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                Request Account Erasure
+              </button>
+            </form>
+
+            {privacyRequests.length > 0 && (
+              <div className="space-y-1.5 text-xs">
+                {privacyRequests.slice(0, 5).map((pr) => (
+                  <div
+                    key={pr.id}
+                    className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded px-3 py-1.5 font-mono text-[11px]"
+                  >
+                    <span>
+                      {pr.id} · {pr.request_type}
+                    </span>
+                    <span className="text-slate-600">
+                      {pr.status} · SLA {pr.sla_due_at.slice(0, 10)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

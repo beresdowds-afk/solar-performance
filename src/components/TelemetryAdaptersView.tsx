@@ -1,7 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Radio, Plus, Send, CheckCircle2, RotateCcw, ShieldAlert } from 'lucide-react';
+import { Radio, Plus, Send, CheckCircle2, RotateCcw, ShieldAlert, RefreshCw, Settings2, Cpu } from 'lucide-react';
 import { apiFetch } from '../api';
-import type { Installation, RemoteCommand, TelemetryAlert, TelemetryIntegration, TenantUser } from '../types';
+import type {
+  Installation,
+  RemoteCommand,
+  TelemetryAlert,
+  TelemetryIntegration,
+  TelemetryRuntimeStatus,
+  TenantUser,
+} from '../types';
 
 interface Props {
   installations: Installation[];
@@ -17,9 +24,21 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
   const [integrations, setIntegrations] = useState<TelemetryIntegration[]>([]);
   const [alerts, setAlerts] = useState<TelemetryAlert[]>([]);
   const [commands, setCommands] = useState<RemoteCommand[]>([]);
+  const [runtime, setRuntime] = useState<TelemetryRuntimeStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [pollingId, setPollingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Transport config modal
+  const [cfgTarget, setCfgTarget] = useState<TelemetryIntegration | null>(null);
+  const [cfgBaseUrl, setCfgBaseUrl] = useState('');
+  const [cfgSiteId, setCfgSiteId] = useState('');
+  const [cfgModbusUnit, setCfgModbusUnit] = useState('1');
+  const [cfgIntervalSec, setCfgIntervalSec] = useState('60');
+  const [cfgCmdTopic, setCfgCmdTopic] = useState('');
+  const [cfgAccessToken, setCfgAccessToken] = useState('');
+  const [cfgPollEnabled, setCfgPollEnabled] = useState(true);
 
   // Register device form
   const [showRegister, setShowRegister] = useState(false);
@@ -48,11 +67,16 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
     setError(null);
     try {
       const [telRes, cmdRes] = await Promise.all([
-        apiFetch<{ integrations: TelemetryIntegration[]; alerts: TelemetryAlert[] }>('/api/telemetry/integrations'),
+        apiFetch<{
+          integrations: TelemetryIntegration[];
+          alerts: TelemetryAlert[];
+          runtime?: TelemetryRuntimeStatus;
+        }>('/api/telemetry/integrations'),
         apiFetch<{ commands: RemoteCommand[] }>('/api/remote-commands'),
       ]);
       setIntegrations(telRes.integrations);
       setAlerts(telRes.alerts);
+      setRuntime(telRes.runtime || null);
       setCommands(cmdRes.commands);
 
       if (telRes.integrations[0] && !telRes.integrations.some((i) => i.id === ingestIntId)) {
@@ -199,16 +223,101 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
     }
   };
 
+  const handleOpenTransportConfig = (intg: TelemetryIntegration) => {
+    setCfgTarget(intg);
+    setCfgBaseUrl(intg.transport_config?.cloud_base_url || '');
+    setCfgSiteId(intg.transport_config?.vendor_site_id || '');
+    setCfgModbusUnit(String(intg.transport_config?.modbus_unit_id ?? 1));
+    setCfgIntervalSec(String(intg.polling_interval_sec || 60));
+    setCfgCmdTopic(intg.transport_config?.mqtt_command_topic || '');
+    setCfgAccessToken('');
+    setCfgPollEnabled(intg.transport_config?.poll_enabled ?? true);
+  };
+
+  const handleSaveTransportConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cfgTarget) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiFetch(`/api/telemetry/integrations/${cfgTarget.id}/transport-config`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          cloud_base_url: cfgTarget.adapter_type === 'mqtt_gateway' ? undefined : cfgBaseUrl.trim() || null,
+          vendor_site_id: cfgSiteId.trim() || null,
+          modbus_unit_id: Number(cfgModbusUnit || 1),
+          polling_interval_sec: Number(cfgIntervalSec || 60),
+          mqtt_command_topic: cfgCmdTopic.trim() || null,
+          poll_enabled: cfgPollEnabled,
+          credentials: cfgAccessToken.trim() ? { accessToken: cfgAccessToken.trim() } : undefined,
+        }),
+      });
+      setCfgTarget(null);
+      setCfgAccessToken('');
+      setNotice('Device transport, Modbus unit, and cloud polling configuration saved.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update transport configuration.');
+    }
+  };
+
+  const handlePollNow = async (intg: TelemetryIntegration) => {
+    setPollingId(intg.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{
+        status: string;
+        quality_flag?: string;
+        latency_ms: number;
+        error?: string;
+      }>(`/api/telemetry/integrations/${intg.id}/poll-now`, { method: 'POST' });
+      if (res.status === 'INGESTED') {
+        setNotice(`Live cloud poll succeeded for ${intg.device_serial} (${res.latency_ms}ms · quality=${res.quality_flag}).`);
+      } else {
+        setNotice(`Poll status for ${intg.device_serial}: ${res.status}${res.error ? ` — ${res.error}` : ''}`);
+      }
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Live cloud poll failed.');
+      await loadAll();
+    } finally {
+      setPollingId(null);
+    }
+  };
+
   const handleDecideRemoteCommand = async (cmdId: string, action: 'approve_and_execute' | 'reject' | 'rollback') => {
     setError(null);
+    setNotice(null);
     try {
-      await apiFetch(`/api/remote-commands/${cmdId}/decide`, {
+      const res = await apiFetch<{
+        status: string;
+        message?: string;
+        hardware_dispatch?: {
+          transport: string;
+          delivery_status: string;
+          modbus_register: number;
+          latency_ms: number;
+          error?: string | null;
+        };
+      }>(`/api/remote-commands/${cmdId}/decide`, {
         method: 'POST',
         body: JSON.stringify({ action }),
       });
+      if (res.hardware_dispatch) {
+        const d = res.hardware_dispatch;
+        setNotice(
+          `Command ${res.status.toUpperCase()} · Transport: ${d.transport} (Modbus Reg ${d.modbus_register}) · Delivery: ${d.delivery_status} (${d.latency_ms}ms)${
+            d.error ? ` — ${d.error}` : ''
+          }`
+        );
+      } else if (res.message) {
+        setNotice(res.message);
+      }
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Command decision failed.');
+      await loadAll();
     }
   };
 
@@ -221,6 +330,58 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
         <div className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3 text-xs text-emerald-900">{notice}</div>
       )}
 
+      {/* Live MQTT Broker & Cloud Poller Runtime Bar */}
+      {runtime && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="bg-white border border-slate-200 rounded-lg p-4 text-xs space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-900">Live MQTT Broker Listener</span>
+              <span
+                className={`font-mono font-semibold uppercase ${
+                  runtime.mqtt_broker.connection_state === 'connected'
+                    ? 'text-emerald-700'
+                    : runtime.mqtt_broker.configured
+                      ? 'text-amber-700'
+                      : 'text-slate-500'
+                }`}
+              >
+                {runtime.mqtt_broker.connection_state}
+              </span>
+            </div>
+            <div className="font-mono text-[11px] text-slate-600">
+              Broker: {runtime.mqtt_broker.broker_url || 'Not configured (set MQTT_BROKER_URL)'} · Topics:{' '}
+              {runtime.mqtt_broker.subscribed_topic_count}/{runtime.mqtt_broker.desired_topic_count}
+            </div>
+            <div className="text-slate-500">
+              Ingested: {runtime.mqtt_broker.messages_ingested} · Rejected: {runtime.mqtt_broker.messages_rejected} · L2
+              Commands Published: {runtime.mqtt_broker.commands_published}
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg p-4 text-xs space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-900">Inverter Cloud Poller (Deye Cloud &amp; Victron VRM)</span>
+              <span
+                className={`font-mono font-semibold uppercase ${
+                  runtime.cloud_poller.worker_running ? 'text-emerald-700' : 'text-slate-500'
+                }`}
+              >
+                {runtime.cloud_poller.worker_running ? 'SCHEDULER ACTIVE' : 'IDLE'}
+              </span>
+            </div>
+            <div className="font-mono text-[11px] text-slate-600">
+              Deye Env: {runtime.cloud_poller.deye_cloud_env_configured ? 'CONFIGURED' : 'UNSET'} · Victron VRM Env:{' '}
+              {runtime.cloud_poller.victron_vrm_env_configured ? 'CONFIGURED' : 'UNSET'} · Tick:{' '}
+              {Math.round(runtime.cloud_poller.tick_interval_ms / 1000)}s
+            </div>
+            <div className="text-slate-500">
+              Cloud Devices: {runtime.cloud_poller.cloud_integrations_count} · Polls OK:{' '}
+              {runtime.cloud_poller.total_polls_succeeded} · Failed: {runtime.cloud_poller.total_polls_failed}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Adapter Registry + Live Ingestion Tester */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-5">
@@ -230,7 +391,7 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
                 Manufacturer API &amp; EMQX MQTT Device Adapters (TEL-001 – TEL-005)
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Per-device credential fingerprints, strict MQTT topic ACLs, and canonical unit normalization
+                Per-device credential fingerprints, live MQTT ACL subscriptions, cloud polling schedules, and Modbus unit mapping
               </p>
             </div>
             <button
@@ -249,30 +410,63 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
             <div className="text-xs text-slate-500 py-6">No telemetry adapters registered in this tenant yet.</div>
           ) : (
             <div className="space-y-3">
-              {integrations.map((intg) => (
-                <div key={intg.id} className="border border-slate-200 rounded-md p-3.5 text-xs space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Radio className="w-3.5 h-3.5 text-slate-600" />
-                      <span className="font-semibold text-slate-900">{intg.site_name}</span>
-                      <span className="font-mono text-slate-500">· {intg.adapter_type} · {intg.device_serial}</span>
+              {integrations.map((intg) => {
+                const isCloud = intg.adapter_type === 'deye_cloud' || intg.adapter_type === 'victron_vrm';
+                const tc = intg.transport_config;
+                return (
+                  <div key={intg.id} className="border border-slate-200 rounded-md p-3.5 text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Radio className="w-3.5 h-3.5 text-slate-600" />
+                        <span className="font-semibold text-slate-900">{intg.site_name}</span>
+                        <span className="font-mono text-slate-500">· {intg.adapter_type} · {intg.device_serial}</span>
+                      </div>
+                      <span
+                        className={`font-mono font-semibold ${
+                          intg.status === 'connected' ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        {intg.status.toUpperCase()} (Poll {intg.polling_interval_sec}s / SLA {intg.freshness_sla_sec}s)
+                      </span>
                     </div>
-                    <span
-                      className={`font-mono font-semibold ${
-                        intg.status === 'connected' ? 'text-emerald-700' : 'text-amber-700'
-                      }`}
-                    >
-                      {intg.status.toUpperCase()} (SLA {intg.freshness_sla_sec}s)
-                    </span>
+                    <div className="font-mono text-[11px] text-slate-600 break-all">
+                      Topic ACL: {intg.mqtt_topic_acl} · Modbus Unit: {tc?.modbus_unit_id ?? 1}
+                      {tc?.vendor_site_id ? ` · Site ID: ${tc.vendor_site_id}` : ''}
+                      {tc?.has_custom_credentials ? ' · Encrypted Device Token: SET' : ''}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-slate-600">
+                      <span>
+                        {intg.quality_summary} · Last seen:{' '}
+                        {intg.last_seen_at ? new Date(intg.last_seen_at).toLocaleString() : 'Never'}
+                        {tc?.last_poll_status ? ` · Last poll: ${tc.last_poll_status}` : ''}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {isCloud && (
+                          <button
+                            type="button"
+                            disabled={pollingId === intg.id}
+                            onClick={() => handlePollNow(intg)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-slate-200 rounded hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${pollingId === intg.id ? 'animate-spin' : ''}`} />
+                            Poll Cloud Now
+                          </button>
+                        )}
+                        {['installer_principal', 'platform_admin'].includes(activeUser?.role || '') && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenTransportConfig(intg)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border border-slate-200 rounded hover:bg-slate-50"
+                          >
+                            <Settings2 className="w-3 h-3" />
+                            Transport Config
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   </div>
-                  <div className="font-mono text-[11px] text-slate-600 break-all">
-                    Topic ACL: {intg.mqtt_topic_acl} · Cred: {intg.credential_fingerprint}
-                  </div>
-                  <div className="text-slate-600">
-                    {intg.quality_summary} · Last seen: {intg.last_seen_at ? new Date(intg.last_seen_at).toLocaleString() : 'Never'}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -513,60 +707,88 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
         </form>
 
         <div className="space-y-2.5 pt-2">
-          {commands.map((cmd) => (
-            <div key={cmd.id} className="border border-slate-200 rounded-md p-3.5 text-xs flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="font-mono font-semibold text-slate-900">
-                  {cmd.site_name} · {cmd.parameter_name}: {cmd.current_value}{cmd.unit} → {cmd.proposed_value}{cmd.unit}
-                  <span className="ml-2 text-slate-500">[{cmd.status.toUpperCase()}]</span>
+          {commands.map((cmd) => {
+            const latestDispatch = cmd.dispatches?.[0];
+            return (
+              <div key={cmd.id} className="border border-slate-200 rounded-md p-3.5 text-xs flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="font-mono font-semibold text-slate-900">
+                    {cmd.site_name} · {cmd.parameter_name}: {cmd.current_value}{cmd.unit} → {cmd.proposed_value}{cmd.unit}
+                    <span className="ml-2 text-slate-500">[{cmd.status.toUpperCase()}]</span>
+                  </div>
+                  <div className="text-slate-600">
+                    {cmd.expected_effect} · Source: {cmd.manufacturer_source}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-500">
+                    Policy: {cmd.policy_notes} · Idempotency: {cmd.idempotency_key}
+                  </div>
+                  {latestDispatch && (
+                    <div className="font-mono text-[11px] text-slate-600 flex flex-wrap items-center gap-2 pt-0.5">
+                      <Cpu className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <span>
+                        Hardware Dispatch ({latestDispatch.action}): {latestDispatch.transport} · Reg{' '}
+                        {latestDispatch.modbus_register} (FC0{latestDispatch.modbus_function_code ?? 6}) ·{' '}
+                        <span
+                          className={
+                            latestDispatch.delivery_status === 'ACKNOWLEDGED' || latestDispatch.delivery_status === 'SENT'
+                              ? 'text-emerald-700 font-semibold'
+                              : latestDispatch.delivery_status === 'FAILED'
+                                ? 'text-red-700 font-semibold'
+                                : 'text-amber-700 font-semibold'
+                          }
+                        >
+                          {latestDispatch.delivery_status}
+                        </span>{' '}
+                        ({latestDispatch.latency_ms}ms)
+                        {latestDispatch.error_message ? ` — ${latestDispatch.error_message}` : ''}
+                      </span>
+                    </div>
+                  )}
                 </div>
-                <div className="text-slate-600">
-                  {cmd.expected_effect} · Source: {cmd.manufacturer_source}
-                </div>
-                <div className="font-mono text-[11px] text-slate-500">
-                  Policy: {cmd.policy_notes} · Idempotency: {cmd.idempotency_key}
-                </div>
-              </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                {cmd.status === 'proposed' && cmd.policy_validation_status === 'passed' && (
-                  <>
+                <div className="flex items-center gap-2 shrink-0">
+                  {['proposed', 'approved', 'dispatch_failed'].includes(cmd.status) &&
+                    cmd.policy_validation_status === 'passed' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleDecideRemoteCommand(cmd.id, 'approve_and_execute')}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded hover:bg-emerald-800"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          {cmd.status === 'proposed' ? 'Approve & Dispatch' : 'Retry Hardware Dispatch'}
+                        </button>
+                        {cmd.status === 'proposed' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDecideRemoteCommand(cmd.id, 'reject')}
+                            className="px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 rounded hover:bg-red-50"
+                          >
+                            Reject
+                          </button>
+                        )}
+                      </>
+                    )}
+                  {cmd.status === 'executed' && (
                     <button
                       type="button"
-                      onClick={() => handleDecideRemoteCommand(cmd.id, 'approve_and_execute')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 rounded hover:bg-emerald-800"
+                      onClick={() => handleDecideRemoteCommand(cmd.id, 'rollback')}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      Approve &amp; Execute
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Hardware Rollback to {cmd.rollback_value}{cmd.unit}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDecideRemoteCommand(cmd.id, 'reject')}
-                      className="px-3 py-1.5 text-xs font-medium text-red-700 border border-red-200 rounded hover:bg-red-50"
-                    >
-                      Reject
-                    </button>
-                  </>
-                )}
-                {cmd.status === 'executed' && (
-                  <button
-                    type="button"
-                    onClick={() => handleDecideRemoteCommand(cmd.id, 'rollback')}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Rollback to {cmd.rollback_value}{cmd.unit}
-                  </button>
-                )}
-                {cmd.policy_validation_status === 'blocked' && (
-                  <span className="inline-flex items-center gap-1 text-red-700 font-medium">
-                    <ShieldAlert className="w-3.5 h-3.5" />
-                    Policy Blocked
-                  </span>
-                )}
+                  )}
+                  {cmd.policy_validation_status === 'blocked' && (
+                    <span className="inline-flex items-center gap-1 text-red-700 font-medium">
+                      <ShieldAlert className="w-3.5 h-3.5" />
+                      Policy Blocked
+                    </span>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -619,6 +841,119 @@ export const TelemetryAdaptersView: React.FC<Props> = ({
                 </button>
                 <button type="submit" className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md">
                   Provision Device &amp; ACL
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Modal: Transport & Cloud Polling Config */}
+      {cfgTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-md w-full p-6">
+            <h3 className="text-base font-semibold text-slate-900">
+              Hardware Transport &amp; Polling Config ({cfgTarget.device_serial})
+            </h3>
+            <p className="text-xs text-slate-500 mt-1">
+              Adapter: {cfgTarget.adapter_type}. Credentials are encrypted at rest and never displayed back.
+            </p>
+            <form onSubmit={handleSaveTransportConfig} className="mt-4 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-600 mb-1">Modbus Unit ID (1–247)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={247}
+                    value={cfgModbusUnit}
+                    onChange={(e) => setCfgModbusUnit(e.target.value)}
+                    className="w-full border border-slate-200 rounded px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-600 mb-1">Poll Interval (sec)</label>
+                  <input
+                    type="number"
+                    min={15}
+                    max={3600}
+                    value={cfgIntervalSec}
+                    onChange={(e) => setCfgIntervalSec(e.target.value)}
+                    className="w-full border border-slate-200 rounded px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+
+              {(cfgTarget.adapter_type === 'deye_cloud' || cfgTarget.adapter_type === 'victron_vrm') && (
+                <>
+                  <div>
+                    <label className="block text-slate-600 mb-1">
+                      Official Vendor Cloud Base URL (optional override)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder={
+                        cfgTarget.adapter_type === 'deye_cloud'
+                          ? 'https://eu1-developer.deyecloud.com'
+                          : 'https://vrmapi.victronenergy.com'
+                      }
+                      value={cfgBaseUrl}
+                      onChange={(e) => setCfgBaseUrl(e.target.value)}
+                      className="w-full border border-slate-200 rounded px-2.5 py-1.5 font-mono text-[11px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Vendor Site / Station ID (required for Victron VRM)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g., 123456"
+                      value={cfgSiteId}
+                      onChange={(e) => setCfgSiteId(e.target.value)}
+                      className="w-full border border-slate-200 rounded px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">
+                      Per-Device Access Token (write-only; leave blank to keep existing or use server env)
+                    </label>
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder="Optional per-device bearer/VRM token"
+                      value={cfgAccessToken}
+                      onChange={(e) => setCfgAccessToken(e.target.value)}
+                      className="w-full border border-slate-200 rounded px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-slate-700 pt-1">
+                    <input
+                      type="checkbox"
+                      checked={cfgPollEnabled}
+                      onChange={(e) => setCfgPollEnabled(e.target.checked)}
+                    />
+                    Enable automated background cloud polling
+                  </label>
+                </>
+              )}
+
+              {cfgTarget.adapter_type === 'mqtt_gateway' && (
+                <div>
+                  <label className="block text-slate-600 mb-1">MQTT Command Topic Override (optional)</label>
+                  <input
+                    type="text"
+                    placeholder={`tenants/${activeTenantId}/devices/${cfgTarget.device_serial}/command`}
+                    value={cfgCmdTopic}
+                    onChange={(e) => setCfgCmdTopic(e.target.value)}
+                    className="w-full border border-slate-200 rounded px-2.5 py-1.5 font-mono text-[11px]"
+                  />
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                <button type="button" onClick={() => setCfgTarget(null)} className="px-4 py-2 text-xs text-slate-600">
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md">
+                  Save Transport Config
                 </button>
               </div>
             </form>

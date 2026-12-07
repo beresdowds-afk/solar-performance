@@ -253,6 +253,52 @@ export interface AuditEvent {
   created_at: string;
 }
 
+export interface IntegrationTransportConfig {
+  integration_id: string;
+  cloud_base_url: string | null;
+  vendor_site_id: string | null;
+  vendor_device_sn: string | null;
+  modbus_unit_id: number;
+  mqtt_command_topic: string | null;
+  has_custom_credentials: boolean;
+  poll_enabled: boolean;
+  last_polled_at: string | null;
+  next_poll_at: string | null;
+  last_poll_status: string | null;
+  last_poll_error: string | null;
+  consecutive_failures: number;
+  updated_at: string | null;
+}
+
+export interface TelemetryRuntimeStatus {
+  mqtt_broker: {
+    configured: boolean;
+    connection_state: string;
+    broker_url: string | null;
+    client_id: string;
+    desired_topic_count: number;
+    subscribed_topic_count: number;
+    subscribed_topics: string[];
+    messages_received: number;
+    messages_ingested: number;
+    messages_rejected: number;
+    commands_published: number;
+    last_connected_at: string | null;
+    last_message_at: string | null;
+    last_error: string | null;
+  };
+  cloud_poller: {
+    worker_running: boolean;
+    tick_interval_ms: number;
+    deye_cloud_env_configured: boolean;
+    victron_vrm_env_configured: boolean;
+    cloud_integrations_count: number;
+    last_tick_at: string | null;
+    total_polls_succeeded: number;
+    total_polls_failed: number;
+  };
+}
+
 export interface TelemetryIntegration {
   id: string;
   installation_id: string;
@@ -266,6 +312,7 @@ export interface TelemetryIntegration {
   last_seen_at: string | null;
   status: 'connected' | 'stale' | 'error' | 'paused';
   quality_summary: string;
+  transport_config?: IntegrationTransportConfig;
 }
 
 export interface TelemetryAlert {
@@ -313,6 +360,24 @@ export interface MaintenanceSchedule {
   status: 'scheduled' | 'due_soon' | 'overdue' | 'completed';
 }
 
+export interface RemoteCommandDispatch {
+  id: string;
+  command_id: string;
+  action: 'execute' | 'rollback';
+  transport: 'mqtt_modbus' | 'deye_cloud' | 'victron_vrm' | 'unconfigured_transport';
+  target_endpoint: string;
+  modbus_unit_id: number | null;
+  modbus_function_code: number | null;
+  modbus_register: number | null;
+  applied_value: string;
+  delivery_status: 'ACKNOWLEDGED' | 'SENT' | 'FAILED' | 'UNCONFIGURED';
+  http_status: number | null;
+  latency_ms: number;
+  error_message: string | null;
+  dispatched_by: string;
+  dispatched_at: string;
+}
+
 export interface RemoteCommand {
   id: string;
   installation_id: string;
@@ -326,12 +391,13 @@ export interface RemoteCommand {
   policy_validation_status: 'passed' | 'blocked';
   policy_notes: string;
   idempotency_key: string;
-  status: 'proposed' | 'approved' | 'executed' | 'rolled_back' | 'rejected';
+  status: 'proposed' | 'approved' | 'executed' | 'dispatch_failed' | 'rolled_back' | 'rejected';
   proposed_by: string;
   approved_by: string | null;
   executed_at: string | null;
   rollback_value: string | null;
   created_at: string;
+  dispatches?: RemoteCommandDispatch[];
 }
 
 export interface FleetAnalyticsReport {

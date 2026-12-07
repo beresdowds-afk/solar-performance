@@ -1,10 +1,21 @@
 import crypto from 'node:crypto';
 import type express from 'express';
+import { resolveRequiredSecret } from './config.ts';
 import { db, recordAuditEvent } from './db.ts';
+import {
+  buildTransactionalEmailHtml,
+  confirmOtpVerification,
+  createOtpVerification,
+  isSendchampConfigured,
+  sendEmail,
+  type SendchampDispatchContext,
+  type SendchampOtpChannel,
+} from './sendchamp.ts';
 import type { AccountPurpose, PlatformUser, UserRole } from './types.ts';
 
-const AUTH_SECRET = process.env.AUTH_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const MFA_ENC_KEY = crypto.createHash('sha256').update(AUTH_SECRET).digest();
+function getMfaEncryptionKey(): Buffer {
+  return crypto.createHash('sha256').update(resolveRequiredSecret('AUTH_SESSION_SECRET')).digest();
+}
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
@@ -75,7 +86,7 @@ export function verifyTotpCode(base32Secret: string, submittedCode: string): boo
 
 export function encryptMfaSecret(secret: string): string {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', MFA_ENC_KEY, iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getMfaEncryptionKey(), iv);
   const enc = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
@@ -83,9 +94,35 @@ export function encryptMfaSecret(secret: string): string {
 
 export function decryptMfaSecret(ciphertext: string): string {
   const [ivHex, tagHex, encHex] = ciphertext.split(':');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', MFA_ENC_KEY, Buffer.from(ivHex, 'hex'));
+  const decipher = crypto.createDecipheriv('aes-256-gcm', getMfaEncryptionKey(), Buffer.from(ivHex, 'hex'));
   decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
   return Buffer.concat([decipher.update(Buffer.from(encHex, 'hex')), decipher.final()]).toString('utf8');
+}
+
+export function hasEnabledMfa(userId: string): boolean {
+  const row = db
+    .prepare(`SELECT id FROM user_mfa_methods WHERE user_id = ? AND status = 'ENABLED' LIMIT 1`)
+    .get(userId);
+  return Boolean(row);
+}
+
+export function hasActiveSupportElevation(actorUserId: string, targetOrgId: string): {
+  active: boolean;
+  elevationId?: string;
+  expiresAt?: string;
+} {
+  const now = new Date().toISOString();
+  const row = db
+    .prepare(
+      `SELECT id, expires_at FROM support_elevations
+       WHERE actor_user_id = ? AND target_organisation_id = ?
+         AND revoked_at IS NULL AND starts_at <= ? AND expires_at > ?
+       ORDER BY expires_at DESC LIMIT 1`
+    )
+    .get(actorUserId, targetOrgId, now, now) as { id: string; expires_at: string } | undefined;
+
+  if (!row) return { active: false };
+  return { active: true, elevationId: row.id, expiresAt: row.expires_at };
 }
 
 export function rotateUserSession(sessionId: string, mfaVerified?: boolean): { rawSessionToken: string; rawCsrfToken: string } {
@@ -137,7 +174,7 @@ export function sha256Hex(val: string): string {
 }
 
 export function hmacToken(val: string): string {
-  return crypto.createHmac('sha256', AUTH_SECRET).update(val).digest('hex');
+  return crypto.createHmac('sha256', resolveRequiredSecret('AUTH_SESSION_SECRET')).update(val).digest('hex');
 }
 
 export function validatePasswordStrength(password: string): string | null {
@@ -231,6 +268,188 @@ export function redeemVerificationChallenge(params: {
 
   if (row.attempts >= row.max_attempts) {
     return { ok: false, error: 'Maximum verification attempts exceeded. Request a new code.' };
+  }
+
+  const submittedHash = hmacToken(params.code.trim());
+  const match =
+    submittedHash.length === row.code_hash.length &&
+    crypto.timingSafeEqual(Buffer.from(submittedHash), Buffer.from(row.code_hash));
+
+  if (!match) {
+    db.prepare('UPDATE verification_challenges SET attempts = attempts + 1 WHERE id = ?').run(row.id);
+    return { ok: false, error: 'Invalid verification code.' };
+  }
+
+  db.prepare('UPDATE verification_challenges SET consumed_at = ? WHERE id = ?').run(now, row.id);
+  return { ok: true, userId: row.user_id };
+}
+
+export async function dispatchVerificationChallengeViaSendchamp(
+  params: {
+    challengeId: string;
+    userId: string;
+    channel: 'email_verify' | 'phone_otp' | 'password_reset';
+    destination: string;
+    code: string;
+    displayName?: string;
+    otpTransport?: SendchampOtpChannel;
+  },
+  ctx?: SendchampDispatchContext
+): Promise<{
+  delivered: boolean;
+  transport: 'sendchamp_otp' | 'sendchamp_email' | 'sandbox_verification_inbox';
+  providerReference: string | null;
+  error: string | null;
+}> {
+  if (!isSendchampConfigured(ctx?.env)) {
+    return {
+      delivered: false,
+      transport: 'sandbox_verification_inbox',
+      providerReference: null,
+      error: null,
+    };
+  }
+
+  const dispatchCtx: SendchampDispatchContext = {
+    ...ctx,
+    actorUserId: params.userId,
+    relatedResourceType: 'verification_challenge',
+    relatedResourceId: params.challengeId,
+  };
+
+  if (params.channel === 'phone_otp') {
+    const otpChannel: SendchampOtpChannel =
+      params.otpTransport === 'whatsapp' || params.otpTransport === 'voice' ? params.otpTransport : 'sms';
+    const res = await createOtpVerification(
+      {
+        channel: otpChannel,
+        customerMobileNumber: params.destination,
+        tokenType: 'numeric',
+        tokenLength: 6,
+        expirationMinutes: 10,
+        metaData: { challenge_id: params.challengeId, user_id: params.userId },
+      },
+      dispatchCtx
+    );
+
+    if (res.ok && res.providerReference) {
+      db.prepare(
+        `INSERT OR REPLACE INTO verification_provider_refs (challenge_id, provider, provider_reference, delivery_channel, created_at)
+         VALUES (?, 'sendchamp', ?, ?, ?)`
+      ).run(params.challengeId, res.providerReference, otpChannel, new Date().toISOString());
+    }
+
+    return {
+      delivered: res.ok,
+      transport: 'sendchamp_otp',
+      providerReference: res.providerReference,
+      error: res.error,
+    };
+  }
+
+  const isReset = params.channel === 'password_reset';
+  const subject = isReset
+    ? 'Reset your Solar Performance Intelligence password'
+    : 'Verify your Solar Performance Intelligence email';
+  const html = buildTransactionalEmailHtml({
+    heading: isReset ? 'Password Reset Verification' : 'Verify Your Email Address',
+    greeting: params.displayName ? `Hello ${params.displayName},` : undefined,
+    bodyParagraphs: isReset
+      ? [
+          'We received a request to reset your Solar Performance Intelligence account password.',
+          'Enter this single-use verification token within 10 minutes to complete your password reset:',
+        ]
+      : [
+          'Thank you for registering with Solar Performance Intelligence.',
+          'Enter this single-use verification token within 10 minutes to activate your account:',
+        ],
+    highlightCode: params.code,
+  });
+
+  const emailRes = await sendEmail(
+    {
+      to: { email: params.destination, name: params.displayName || params.destination },
+      subject,
+      body: html,
+      bodyType: 'text/html',
+    },
+    dispatchCtx
+  );
+
+  return {
+    delivered: emailRes.ok,
+    transport: 'sendchamp_email',
+    providerReference: emailRes.providerReference,
+    error: emailRes.error,
+  };
+}
+
+export async function redeemVerificationChallengeAsync(
+  params: {
+    channel: 'email_verify' | 'phone_otp' | 'password_reset';
+    destination: string;
+    code: string;
+  },
+  ctx?: SendchampDispatchContext
+): Promise<{ ok: true; userId: string } | { ok: false; error: string }> {
+  const now = new Date().toISOString();
+  const row = db
+    .prepare(
+      `SELECT * FROM verification_challenges
+       WHERE channel = ? AND destination = ? AND consumed_at IS NULL
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(params.channel, params.destination) as
+    | {
+        id: string;
+        user_id: string;
+        code_hash: string;
+        attempts: number;
+        max_attempts: number;
+        expires_at: string;
+      }
+    | undefined;
+
+  if (!row) {
+    return { ok: false, error: 'No active verification challenge found for this destination.' };
+  }
+
+  if (row.expires_at < now) {
+    return { ok: false, error: 'Verification code has expired. Request a fresh code.' };
+  }
+
+  if (row.attempts >= row.max_attempts) {
+    return { ok: false, error: 'Maximum verification attempts exceeded. Request a new code.' };
+  }
+
+  const providerRef = db
+    .prepare(
+      `SELECT provider, provider_reference FROM verification_provider_refs
+       WHERE challenge_id = ? AND provider = 'sendchamp'`
+    )
+    .get(row.id) as { provider: string; provider_reference: string } | undefined;
+
+  if (providerRef) {
+    const confirmRes = await confirmOtpVerification(
+      {
+        verificationCode: params.code.trim(),
+        verificationReference: providerRef.provider_reference,
+      },
+      {
+        ...ctx,
+        actorUserId: row.user_id,
+        relatedResourceType: 'verification_challenge',
+        relatedResourceId: row.id,
+      }
+    );
+
+    if (!confirmRes.ok) {
+      db.prepare('UPDATE verification_challenges SET attempts = attempts + 1 WHERE id = ?').run(row.id);
+      return { ok: false, error: 'Invalid verification code.' };
+    }
+
+    db.prepare('UPDATE verification_challenges SET consumed_at = ? WHERE id = ?').run(now, row.id);
+    return { ok: true, userId: row.user_id };
   }
 
   const submittedHash = hmacToken(params.code.trim());
